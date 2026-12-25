@@ -50,6 +50,7 @@ document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.tog
 </div>
 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
 <button type="button" class="action green" style="margin:0;" onclick="refreshAll()">Refresh Data</button>
+<button type="button" class="action green" style="margin:0;" onclick="connectSafeApp()">Connect Safe</button>
 <button type="button" class="action" style="margin:0;" onclick="connectInjected()">Connect Injected Wallet</button>
 <button type="button" class="action amber" style="margin:0;" onclick="connectWalletConnect()">WalletConnect</button>
 </div>
@@ -295,6 +296,13 @@ let wcProviderInstance = null;
 let signer = null;
 let userAddr = null;
 
+// Safe Apps context. When embedded in Safe, the Safe itself is the wallet;
+// owners approve/execute proposals in the Safe UI (not with an EOA private key).
+let safeSdk = null;
+let safeInfo = null;
+let safeContext = false;
+let browserWalletProvider = null;
+
 const V19_ABI = [
 "function nextMarketId() view returns (uint256)",
 "function totalPoolLiquidityINRP() view returns (uint256)",
@@ -383,47 +391,215 @@ function resetConfig() {
 localStorage.removeItem("inrp_v19_cfg");
 location.reload();
 }
-// BNB Smart Chain mainnet wallet connection (MetaMask / injected / WalletConnect).
-async function ensureBscNetwork(eip1193) {
-  const chainId = await eip1193.request({ method: "eth_chainId" });
-  if (String(chainId).toLowerCase() === BSC_CHAIN_HEX) return;
-  try { await eip1193.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_CHAIN_HEX }] }); }
-  catch (err) {
-    if (err.code !== 4902) throw err;
-    await eip1193.request({ method: "wallet_addEthereumChain", params: [{ chainId: BSC_CHAIN_HEX, chainName: "BNB Smart Chain", nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 }, rpcUrls: [BSC_RPC], blockExplorerUrls: ["https://bscscan.com"] }] });
+// Safe Apps SDK integration + standard EIP-1193 wallet connectors.
+async function loadSafeSdk() {
+  if (safeSdk) return safeSdk;
+  const sdkMod = await import("https://esm.sh/@safe-global/safe-apps-sdk@9.1.0");
+  const SafeAppsSDK = sdkMod.default || sdkMod.SafeAppsSDK;
+  if (!SafeAppsSDK) throw new Error("Safe Apps SDK could not be loaded.");
+  safeSdk = new SafeAppsSDK({ allowedDomains: [/^app\.safe\.global$/] });
+  return safeSdk;
+}
+
+async function detectSafeApp() {
+  try {
+    const sdk = await loadSafeSdk();
+    // Outside Safe, getInfo will not receive a response. Keep detection bounded.
+    const info = await Promise.race([
+      sdk.safe.getInfo(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Safe context not detected")), 2200))
+    ]);
+    if (!info || !info.safeAddress || !info.chainId) return false;
+    safeInfo = info;
+    safeContext = true;
+    const chain = Number(info.chainId);
+    if (chain !== BSC_CHAIN_ID) {
+      document.getElementById("walletLbl").innerText =
+        "Safe detected · Wrong chain (" + chain + ") — switch Safe to BSC";
+      log("Safe detected, but its active chain is " + chain + ". Switch the Safe to BNB Smart Chain (56).", "#f87171");
+      return true;
+    }
+    await connectSafeApp();
+    return true;
+  } catch (_) {
+    return false;
   }
 }
+
+async function connectSafeApp() {
+  try {
+    const sdk = await loadSafeSdk();
+    const info = safeInfo || await sdk.safe.getInfo();
+    if (!info || !info.safeAddress) throw new Error("Safe context was not returned. Open this URL from Safe → Apps.");
+    safeInfo = info;
+    safeContext = true;
+
+    if (Number(info.chainId) !== BSC_CHAIN_ID) {
+      signer = null;
+      userAddr = null;
+      activeEip1193 = null;
+      document.getElementById("walletLbl").innerText =
+        "Safe detected · Switch Safe to BSC (56)";
+      throw new Error("Safe is connected to chain " + info.chainId + ". Change the Safe network to BNB Smart Chain (56) in Safe; this app cannot switch the Safe network itself.");
+    }
+
+    const providerMod = await import("https://esm.sh/@safe-global/safe-apps-provider@0.18.6");
+    const SafeAppProvider = providerMod.SafeAppProvider || providerMod.default;
+    if (!SafeAppProvider) throw new Error("Safe Apps provider could not be loaded.");
+
+    const safeProvider = new SafeAppProvider(info, sdk);
+    const bp = new ethers.BrowserProvider(safeProvider, "any");
+    const safeSigner = await bp.getSigner();
+    const signerAddress = await safeSigner.getAddress();
+
+    signer = safeSigner;
+    userAddr = info.safeAddress;
+    activeEip1193 = safeProvider;
+    browserWalletProvider = bp;
+
+    // Ethers sees a Safe proposal hash as the submitted hash. It is not an
+    // on-chain transaction hash. Wait for Safe execution, then fetch the real
+    // receipt from the configured BSC RPC before allowing sequential steps
+    // (e.g. token approval followed by a mint) to continue.
+    const rpcProvider = getProvider();
+    bp.waitForTransaction = async (safeTxHash, confirmations = 1, timeout = 0) => {
+      const started = Date.now();
+      log("Safe transaction proposed: " + safeTxHash + ". Waiting for owner approval and execution in Safe…", "#fbbf24");
+      while (Date.now() - started < 30 * 60 * 1000) {
+        let detail = null;
+        try { detail = await sdk.txs.getBySafeTxHash(safeTxHash); } catch (_) {}
+        if (detail) {
+          const status = String(detail.txStatus || "").toUpperCase();
+          if (status === "CANCELLED" || status === "FAILED" || detail.isExecuted === false && detail.failed === true) {
+            throw new Error("The Safe transaction was " + status.toLowerCase() + ".");
+          }
+          if (detail.txHash) {
+            log("Safe transaction executed on-chain: " + detail.txHash, "#34d399");
+            return await rpcProvider.waitForTransaction(detail.txHash, confirmations, timeout);
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 4000));
+      }
+      throw new Error("Safe proposal is still pending. Check the Safe transaction queue and retry the app action after it has executed.");
+    };
+
+    document.getElementById("walletLbl").innerText = "Safe: " + info.safeAddress;
+    log("Safe detected and connected on BNB Smart Chain: " + info.safeAddress, "#34d399");
+    refreshAll();
+  } catch (e) {
+    log("Safe connection error: " + (e.shortMessage || e.message), "#f87171");
+  }
+}
+
+async function ensureBscNetwork(eip1193) {
+  if (safeContext) {
+    if (!safeInfo || Number(safeInfo.chainId) !== BSC_CHAIN_ID) {
+      throw new Error("Switch the Safe network to BNB Smart Chain (chain ID 56) in the Safe interface.");
+    }
+    return;
+  }
+  const chainId = await eip1193.request({ method: "eth_chainId" });
+  if (String(chainId).toLowerCase() === BSC_CHAIN_HEX) return;
+  try {
+    await eip1193.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_CHAIN_HEX }] });
+  } catch (err) {
+    if (err.code !== 4902) throw err;
+    await eip1193.request({ method: "wallet_addEthereumChain", params: [{
+      chainId: BSC_CHAIN_HEX,
+      chainName: "BNB Smart Chain",
+      nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 },
+      rpcUrls: [BSC_RPC],
+      blockExplorerUrls: ["https://bscscan.com"]
+    }] });
+  }
+}
+
 async function setConnectedProvider(eip1193, label) {
+  safeContext = false;
+  safeInfo = null;
   await ensureBscNetwork(eip1193);
   const browserProvider = new ethers.BrowserProvider(eip1193, "any");
-  signer = await browserProvider.getSigner(); userAddr = await signer.getAddress(); activeEip1193 = eip1193;
+  signer = await browserProvider.getSigner();
+  userAddr = await signer.getAddress();
+  activeEip1193 = eip1193;
+  browserWalletProvider = browserProvider;
   document.getElementById("walletLbl").innerText = label + ": " + userAddr;
   log(label + " connected on BNB Smart Chain: " + userAddr, "#34d399");
   if (eip1193.on) {
-    eip1193.on("accountsChanged", async accounts => { if (!accounts || !accounts.length) { signer=null; userAddr=null; document.getElementById("walletLbl").innerText="Not Connected"; } else { const p=new ethers.BrowserProvider(eip1193,"any"); signer=await p.getSigner(); userAddr=await signer.getAddress(); document.getElementById("walletLbl").innerText=label+": "+userAddr; } refreshAll(); });
-    eip1193.on("chainChanged", async () => { try { await ensureBscNetwork(eip1193); const p=new ethers.BrowserProvider(eip1193,"any"); signer=await p.getSigner(); userAddr=await signer.getAddress(); refreshAll(); } catch(e) { signer=null; log("Switch wallet back to BNB Smart Chain (56).", "#f87171"); } });
+    eip1193.on("accountsChanged", async accounts => {
+      if (!accounts || !accounts.length) {
+        signer = null; userAddr = null;
+        document.getElementById("walletLbl").innerText = "Not Connected";
+      } else {
+        const p = new ethers.BrowserProvider(eip1193, "any");
+        signer = await p.getSigner(); userAddr = await signer.getAddress();
+        browserWalletProvider = p;
+        document.getElementById("walletLbl").innerText = label + ": " + userAddr;
+      }
+      refreshAll();
+    });
+    eip1193.on("chainChanged", async () => {
+      try {
+        await ensureBscNetwork(eip1193);
+        const p = new ethers.BrowserProvider(eip1193, "any");
+        signer = await p.getSigner(); userAddr = await signer.getAddress();
+        browserWalletProvider = p;
+        refreshAll();
+      } catch (_) {
+        signer = null;
+        log("Switch wallet back to BNB Smart Chain (56).", "#f87171");
+      }
+    });
   }
   refreshAll();
 }
+
 async function connectInjected() {
- try {
-   const eth=window.ethereum; if(!eth) return alert("No injected wallet found. Open this app in MetaMask, Rabby, Trust Wallet, or a compatible wallet browser.");
-   const providers=Array.isArray(eth.providers)?eth.providers:[eth];
-   const chosen=providers.find(p=>p.isMetaMask) || providers[0];
-   await chosen.request({method:"eth_requestAccounts"}); await setConnectedProvider(chosen, chosen.isMetaMask?"MetaMask":"Injected wallet");
- } catch(e) { log("Wallet connection error: "+(e.shortMessage||e.message),"#f87171"); }
+  try {
+    if (safeContext) {
+      log("Safe is already the active wallet. Use the Safe interface to approve transactions.", "#fbbf24");
+      return;
+    }
+    const eth = window.ethereum;
+    if (!eth) return alert("No injected wallet found. Open this app in MetaMask, Rabby, Trust Wallet, or a compatible wallet browser.");
+    const providers = Array.isArray(eth.providers) ? eth.providers : [eth];
+    const chosen = providers.find(p => p.isMetaMask) || providers[0];
+    await chosen.request({ method: "eth_requestAccounts" });
+    await setConnectedProvider(chosen, chosen.isMetaMask ? "MetaMask" : "Injected wallet");
+  } catch (e) {
+    log("Wallet connection error: " + (e.shortMessage || e.message), "#f87171");
+  }
 }
+
 async function connectWalletConnect() {
- try {
-   const projectId=document.getElementById("cfgWcId").value.trim(); if(!projectId) return alert("Enter a WalletConnect Project ID.");
-   const mod=await import("https://esm.sh/@walletconnect/ethereum-provider@2.17.0");
-   const EthereumProvider=mod.EthereumProvider || mod.default;
-   wcProviderInstance=await EthereumProvider.init({projectId,chains:[BSC_CHAIN_ID],optionalChains:[BSC_CHAIN_ID],showQrModal:true,rpcMap:{[BSC_CHAIN_ID]:BSC_RPC}});
-   await wcProviderInstance.connect(); await setConnectedProvider(wcProviderInstance,"WalletConnect");
- } catch(e) { log("WalletConnect error: "+(e.shortMessage||e.message),"#f87171"); }
+  try {
+    if (safeContext) {
+      log("Safe is already the active wallet. WalletConnect is not needed inside Safe.", "#fbbf24");
+      return;
+    }
+    const projectId = document.getElementById("cfgWcId").value.trim();
+    if (!projectId) return alert("Enter a WalletConnect Project ID.");
+    const mod = await import("https://esm.sh/@walletconnect/ethereum-provider@2.17.0");
+    const EthereumProvider = mod.EthereumProvider || mod.default;
+    wcProviderInstance = await EthereumProvider.init({
+      projectId, chains: [BSC_CHAIN_ID], optionalChains: [BSC_CHAIN_ID],
+      showQrModal: true, rpcMap: { [BSC_CHAIN_ID]: BSC_RPC }
+    });
+    await wcProviderInstance.connect();
+    await setConnectedProvider(wcProviderInstance, "WalletConnect");
+  } catch (e) {
+    log("WalletConnect error: " + (e.shortMessage || e.message), "#f87171");
+  }
 }
 function getProvider() { return new ethers.JsonRpcProvider(document.getElementById("cfgRpc").value.trim()); }
-async function requireWallet() { if(!signer || !activeEip1193) throw new Error("Connect your wallet first."); await ensureBscNetwork(activeEip1193); const net=await activeEip1193.request({method:"eth_chainId"}); if(String(net).toLowerCase()!==BSC_CHAIN_HEX) throw new Error("Wallet must be on BNB Smart Chain (chain ID 56)."); }
+async function requireWallet() {
+  if (!signer || !activeEip1193) throw new Error("Connect your wallet first.");
+  await ensureBscNetwork(activeEip1193);
+  if (!safeContext) {
+    const net = await activeEip1193.request({ method: "eth_chainId" });
+    if (String(net).toLowerCase() !== BSC_CHAIN_HEX) throw new Error("Wallet must be on BNB Smart Chain (chain ID 56).");
+  }
+}
 function toCodeBytes(str) { return str.trim() ? ethers.keccak256(ethers.toUtf8Bytes(str.trim())) : ethers.ZeroHash; }
 async function refreshAll() {
  try {
@@ -665,8 +841,12 @@ log("Asset registered in V19 (Mode 1)!", "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 // Expose functions used by the existing inline UI controls.
-Object.assign(window,{showTab,refreshAll,connectInjected,connectWalletConnect,saveConfig,resetConfig,quoteMintUI,quoteRedeemUI,doMint,doRedeem,doCreateMarket,doPostOrder,doFillOrder,doDexSwap,doDexAddLp,doLpAdd,doLpRemove,doClaimLp,doRegPartner,doClaimPartner,doBindRef,doAdminSeed,doSetFeed,doRegAsset});
+Object.assign(window,{showTab,refreshAll,connectSafeApp,connectInjected,connectWalletConnect,saveConfig,resetConfig,quoteMintUI,quoteRedeemUI,doMint,doRedeem,doCreateMarket,doPostOrder,doFillOrder,doDexSwap,doDexAddLp,doLpAdd,doLpRemove,doClaimLp,doRegPartner,doClaimPartner,doBindRef,doAdminSeed,doSetFeed,doRegAsset});
 loadSavedConfig();
+// Safe requires automatic selection as soon as the app is opened inside its iframe.
+detectSafeApp().then(found => {
+  if (!found) log("Safe context not detected. Use an injected wallet or WalletConnect when opening outside Safe.", "#94a3b8");
+});
 function showTab(idx) {
 document.querySelectorAll(".tab-btn").forEach(function(b, i) { b.classList.toggle("active", i === idx); });
 document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.toggle("active", i === idx); });
