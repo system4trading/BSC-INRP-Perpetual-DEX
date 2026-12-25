@@ -3,10 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <title>INRP Perpetual Futures V19 & Secondary Marketplace dApp</title>
-<script src="https://cloudflare.com"></script>
-<script src="https://unpkg.com"></script>
-<script src="https://unpkg.com"></script>
-<script src="https://unpkg.com"></script>
+
 <style>
 body { font-family: system-ui, sans-serif; background: #090d16; color: #e2e8f0; max-width: 1220px; margin: 18px auto; padding: 14px; }
 .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px; }
@@ -49,26 +46,26 @@ document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.tog
 <div class="header">
 <div>
 <h2 style="margin:0;">INRP Perpetual Futures & Secondary Marketplace (V19 Suite)</h2>
-<span style="font-size:12px; color:#94a3b8;">BNB Smart Chain · Safe{Wallet} Custom App, MetaMask & WalletConnect Ready</span>
+<span style="font-size:12px; color:#94a3b8;">BNB Smart Chain Mainnet · MetaMask / Injected Wallet & WalletConnect</span>
 </div>
 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
 <button type="button" class="action green" style="margin:0;" onclick="refreshAll()">Refresh Data</button>
-<button type="button" class="action" style="margin:0;" onclick="connectInjected()">Connect Safe / Injected</button>
+<button type="button" class="action" style="margin:0;" onclick="connectInjected()">Connect Injected Wallet</button>
 <button type="button" class="action amber" style="margin:0;" onclick="connectWalletConnect()">WalletConnect</button>
 </div>
 </div>
 
 <div class="card" style="padding:12px 16px;">
-<div style="display:grid; grid-template-columns:repeat(6,1fr); gap:8px;">
-<div><label style="margin:0;">Protocol V19</label><input id="cfgV19" placeholder="0x..." /></div>
-<div><label style="margin:0;">Fee Vault V2</label><input id="cfgVault" placeholder="0x..." /></div>
-<div><label style="margin:0;">P2P Marketplace V5</label><input id="cfgMkt" placeholder="0x..." /></div>
-<div><label style="margin:0;">Oracle Router</label><input id="cfgOracle" placeholder="0x..." /></div>
-<div><label style="margin:0;">INRP (6 Dec)</label><input id="cfgInrp" placeholder="0x..." /></div>
+<div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px;">
+<div><label style="margin:0;">Protocol V19</label><input id="cfgV19" value="0x6Ef3F5dBDc295269a1C92068589C9B0bd141dCaa" /></div>
+<div><label style="margin:0;">Fee Vault V2</label><input id="cfgVault" value="0x2E6Aaf01925B7c41740312b55784E1807ABb65D3" /></div>
+<div><label style="margin:0;">P2P Marketplace V5</label><input id="cfgMkt" value="0x6fcA1504F853E312837A8d5a6f520A0Cf7de63cA" /></div>
+<div><label style="margin:0;">Oracle Router</label><input id="cfgOracle" value="0x4b1714a244B61a3CEE0Cdf437906f0B95d11e26c" /></div>
+<div><label style="margin:0;">INRP (6 Dec)</label><input id="cfgInrp" value="0x33987b4B97033DfB0943c4eE67C4aaDD146eE580" /></div>
 <div><label style="margin:0;">Pancake V2 Router</label><input id="cfgRouter" value="0x10ED43C718714eb63d5aA57B78B54704E256024E" /></div>
 </div>
 <div style="display:flex; gap:8px; margin-top:8px; align-items:center; flex-wrap:wrap;">
-<input id="cfgRpc" value="https://binance.org" style="max-width:260px; margin:0;" />
+<input id="cfgRpc" value="https://bsc-dataseed.bnbchain.org" style="max-width:260px; margin:0;" />
 <input id="cfgWcId" placeholder="WalletConnect Project ID (Optional)" style="max-width:240px; margin:0;" />
 <button type="button" class="action green" style="margin:0;" onclick="saveConfig()">Save & Reload</button>
 <button type="button" class="action red" style="margin:0;" onclick="resetConfig()">Reset</button>
@@ -159,7 +156,7 @@ document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.tog
 <input id="dexSwapIn" placeholder="100" />
 <button type="button" class="action" onclick="doDexSwap()">Approve Router & Swap on PancakeSwap</button>
 <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
-<div><label>Add LP: INRP Amount</label><input id="dexLpInrp" placeholder="50" /></div>
+<div><label>Add LP: Perp Token Amount</label><input id="dexLpPerp" placeholder="50" /></div><div><label>Add LP: INRP Amount</label><input id="dexLpInrp" placeholder="50" /></div>
 </div>
 <button type="button" class="action green" onclick="doDexAddLp()">Add Liquidity on PancakeSwap V2</button>
 </div>
@@ -286,8 +283,15 @@ document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.tog
 <div id="log" style="margin-top:8px;"></div>
 </div>
 
-<script>
+<script type="module">
+import { ethers } from "https://esm.sh/ethers@6.13.5";
+const BSC_CHAIN_ID = 56;
+const BSC_CHAIN_HEX = "0x38";
 const BSC_USDT = "0x55d398326f99059fF775485246999027B3197955";
+const DEFAULT_WC_PROJECT_ID = "ccef25dcfdb87869f9617936952c987d";
+const BSC_RPC = "https://bsc-dataseed.bnbchain.org";
+let activeEip1193 = null;
+let wcProviderInstance = null;
 let signer = null;
 let userAddr = null;
 
@@ -346,7 +350,7 @@ const ERC20_ABI = ["function balanceOf(address) view returns (uint256)", "functi
 
 function log(msg, c = "#e2e8f0") {
 const el = document.getElementById("log");
-el.innerHTML += <span style="color:${c};">[${new Date().toLocaleTimeString()}] ${msg}&lt;/span&gt;&lt;br/>;
+const line = document.createElement("div"); line.style.color = c; line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`; el.appendChild(line);
 el.scrollTop = el.scrollHeight;
 }
 
@@ -360,6 +364,7 @@ if (saved.inrp) document.getElementById("cfgInrp").value = saved.inrp;
 
 if (saved.rpc) document.getElementById("cfgRpc").value = saved.rpc;
 if (saved.wcId) document.getElementById("cfgWcId").value = saved.wcId;
+else document.getElementById("cfgWcId").value = DEFAULT_WC_PROJECT_ID;
 }
 function saveConfig() {
 localStorage.setItem("inrp_v19_cfg", JSON.stringify({
@@ -378,147 +383,75 @@ function resetConfig() {
 localStorage.removeItem("inrp_v19_cfg");
 location.reload();
 }
-// Safe{Wallet} Custom App + Injected EIP-1193 Provider Support
+// BNB Smart Chain mainnet wallet connection (MetaMask / injected / WalletConnect).
+async function ensureBscNetwork(eip1193) {
+  const chainId = await eip1193.request({ method: "eth_chainId" });
+  if (String(chainId).toLowerCase() === BSC_CHAIN_HEX) return;
+  try { await eip1193.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_CHAIN_HEX }] }); }
+  catch (err) {
+    if (err.code !== 4902) throw err;
+    await eip1193.request({ method: "wallet_addEthereumChain", params: [{ chainId: BSC_CHAIN_HEX, chainName: "BNB Smart Chain", nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 }, rpcUrls: [BSC_RPC], blockExplorerUrls: ["https://bscscan.com"] }] });
+  }
+}
+async function setConnectedProvider(eip1193, label) {
+  await ensureBscNetwork(eip1193);
+  const browserProvider = new ethers.BrowserProvider(eip1193, "any");
+  signer = await browserProvider.getSigner(); userAddr = await signer.getAddress(); activeEip1193 = eip1193;
+  document.getElementById("walletLbl").innerText = label + ": " + userAddr;
+  log(label + " connected on BNB Smart Chain: " + userAddr, "#34d399");
+  if (eip1193.on) {
+    eip1193.on("accountsChanged", async accounts => { if (!accounts || !accounts.length) { signer=null; userAddr=null; document.getElementById("walletLbl").innerText="Not Connected"; } else { const p=new ethers.BrowserProvider(eip1193,"any"); signer=await p.getSigner(); userAddr=await signer.getAddress(); document.getElementById("walletLbl").innerText=label+": "+userAddr; } refreshAll(); });
+    eip1193.on("chainChanged", async () => { try { await ensureBscNetwork(eip1193); const p=new ethers.BrowserProvider(eip1193,"any"); signer=await p.getSigner(); userAddr=await signer.getAddress(); refreshAll(); } catch(e) { signer=null; log("Switch wallet back to BNB Smart Chain (56).", "#f87171"); } });
+  }
+  refreshAll();
+}
 async function connectInjected() {
-try {
-// 1. Inside Safe{Wallet} Custom App iframe
-if (window.parent !== window && window.SafeAppsSDK && window.SafeAppsProvider) {
-const SdkClass = window.SafeAppsSDK.default || window.SafeAppsSDK;
-const ProviderClass = window.SafeAppsProvider.SafeAppProvider || window.SafeAppsProvider.default;
-const sdk = new SdkClass();
-const safeInfo = await sdk.safe.getInfo();
-const safeProvider = new ProviderClass(safeInfo, sdk);
-const provider = new ethers.BrowserProvider(safeProvider);
-signer = await provider.getSigner();
-userAddr = safeInfo.safeAddress;
-document.getElementById("walletLbl").innerText = "Safe Multisig: " + userAddr;
-log("Safe{Wallet} Custom App connected: " + userAddr, "#34d399");
-refreshAll();
-return;
-}
-// 2. Normal Browser (MetaMask, Rabby, Trust Wallet)
-if (!window.ethereum) return alert("No injected wallet found. Open in MetaMask/Rabby or inside Safe{Wallet}.");
-const provider = new ethers.BrowserProvider(window.ethereum);
-await provider.send("eth_requestAccounts", []);
-signer = await provider.getSigner();
-userAddr = await signer.getAddress();
-document.getElementById("walletLbl").innerText = "Connected: " + userAddr;
-log("Injected wallet connected: " + userAddr, "#34d399");
-refreshAll();
-} catch (e) {
-log("Connection error: " + (e.shortMessage || e.message), "#f87171");
-}
+ try {
+   const eth=window.ethereum; if(!eth) return alert("No injected wallet found. Open this app in MetaMask, Rabby, Trust Wallet, or a compatible wallet browser.");
+   const providers=Array.isArray(eth.providers)?eth.providers:[eth];
+   const chosen=providers.find(p=>p.isMetaMask) || providers[0];
+   await chosen.request({method:"eth_requestAccounts"}); await setConnectedProvider(chosen, chosen.isMetaMask?"MetaMask":"Injected wallet");
+ } catch(e) { log("Wallet connection error: "+(e.shortMessage||e.message),"#f87171"); }
 }
 async function connectWalletConnect() {
-try {
-const projectId = document.getElementById("cfgWcId").value.trim();
-if (!projectId) return alert("Enter a WalletConnect Project ID in the config bar first.");
-const wcLib = window["@walletconnect/ethereum-provider"];
-if (!wcLib || !wcLib.EthereumProvider) return alert("WalletConnect library not loaded.");
-const wcProvider = await wcLib.EthereumProvider.init({
-projectId: projectId,
-chains:,
-showQrModal: true
-});
-await wcProvider.enable();
-const provider = new ethers.BrowserProvider(wcProvider);
-signer = await provider.getSigner();
-userAddr = await signer.getAddress();
-document.getElementById("walletLbl").innerText = "WalletConnect: " + userAddr;
-log("WalletConnect connected: " + userAddr, "#34d399");
-refreshAll();
-} catch (e) {
-log("WalletConnect error: " + (e.shortMessage || e.message), "#f87171");
-}
+ try {
+   const projectId=document.getElementById("cfgWcId").value.trim(); if(!projectId) return alert("Enter a WalletConnect Project ID.");
+   const mod=await import("https://esm.sh/@walletconnect/ethereum-provider@2.17.0");
+   const EthereumProvider=mod.EthereumProvider || mod.default;
+   wcProviderInstance=await EthereumProvider.init({projectId,chains:[BSC_CHAIN_ID],optionalChains:[BSC_CHAIN_ID],showQrModal:true,rpcMap:{[BSC_CHAIN_ID]:BSC_RPC}});
+   await wcProviderInstance.connect(); await setConnectedProvider(wcProviderInstance,"WalletConnect");
+ } catch(e) { log("WalletConnect error: "+(e.shortMessage||e.message),"#f87171"); }
 }
 function getProvider() { return new ethers.JsonRpcProvider(document.getElementById("cfgRpc").value.trim()); }
+async function requireWallet() { if(!signer || !activeEip1193) throw new Error("Connect your wallet first."); await ensureBscNetwork(activeEip1193); const net=await activeEip1193.request({method:"eth_chainId"}); if(String(net).toLowerCase()!==BSC_CHAIN_HEX) throw new Error("Wallet must be on BNB Smart Chain (chain ID 56)."); }
 function toCodeBytes(str) { return str.trim() ? ethers.keccak256(ethers.toUtf8Bytes(str.trim())) : ethers.ZeroHash; }
 async function refreshAll() {
-try {
-const provider = getProvider();
-const v19Addr = document.getElementById("cfgV19").value.trim();
-const vaultAddr = document.getElementById("cfgVault").value.trim();
-const mktAddr = document.getElementById("cfgMkt").value.trim();
-const inrpAddr = document.getElementById("cfgInrp").value.trim();
-if (!v19Addr) return;
-const v19 = new ethers.Contract(v19Addr, V19_ABI, provider);
-const poolLiq = await v19.totalPoolLiquidityINRP();
-const resBal = await v19.availableInrpYield();
-document.getElementById("kpiPool").innerText = Number(ethers.formatUnits(poolLiq, 6)).toLocaleString();
-document.getElementById("kpiReserve").innerText = Number(ethers.formatUnits(resBal, 6)).toLocaleString();
-document.getElementById("anPool").innerText = ethers.formatUnits(poolLiq, 6);
-document.getElementById("anSeed").innerText = ethers.formatUnits(await v19.adminSeedReserveINRP(), 6);
-document.getElementById("anRes").innerText = ethers.formatUnits(resBal, 6);
-document.getElementById("anCol").innerText = ethers.formatUnits(await v19.totalActiveCollateralINRP(), 6);
-document.getElementById("anAcc").innerText = ${ethers.formatUnits(await v19.accruedBorrowFeesINRP(),6)} / ${ethers.formatUnits(await v19.accruedFundingCutINRP(),6)} / ${ethers.formatUnits(await v19.accruedLiquidationPenaltiesINRP(),6)};
-let lpUsdt = 0n, partUsdt = 0n;
-if (userAddr) {
-if (inrpAddr) {
-const inrp = new ethers.Contract(inrpAddr, ERC20_ABI, provider);
-document.getElementById("kpiInrp").innerText = Number(ethers.formatUnits(await inrp.balanceOf(userAddr), 6)).toFixed(2);
-}
-const usdt = new ethers.Contract(BSC_USDT, ERC20_ABI, provider);
-document.getElementById("kpiUsdt").innerText = Number(ethers.formatUnits(await usdt.balanceOf(userAddr), 18)).toFixed(2);
-document.getElementById("stMyLp").innerText = ethers.formatUnits(await v19.lpBalancesINRP(userAddr), 6) + " INRP";
-if (vaultAddr) {
-const vault = new ethers.Contract(vaultAddr, VAULT_ABI, provider);
-lpUsdt = await vault.pendingLpRewardsUSDT(userAddr);
-document.getElementById("stLpUsdt").innerText = ethers.formatUnits(lpUsdt, 18) + " USDT";
-const ref = await vault.userReferrer(userAddr);
-document.getElementById("stMyRef").innerText = ref === ethers.ZeroAddress ? "None" : ref;
-const p = await vault.partners(userAddr);
-partUsdt = p.pendingUSDT;
-document.getElementById("stPartnerCode").innerText = p.isRegistered ? p.code : "Not Registered";
-document.getElementById("stPartnerUsdt").innerText = ethers.formatUnits(partUsdt, 18) + " USDT";
-}
-document.getElementById("kpiRewards").innerText = Number(ethers.formatUnits(lpUsdt + partUsdt, 18)).toFixed(4);
-}
-const nextId = Number(await v19.nextMarketId());
-const tpOn = await v19.takeProfitEnabled();
-const tpCapBps = await v19.takeProfitCapBps();
-let rows = "", opts = "";
-for (let id = 1; id < nextId; id++) {
-const m = await v19.getMarketInfo(id);
-if (!m.isActive) continue;
-const nav = await v19.getMarketNAV(id);
-const px = await v19.getEffectiveAssetPrice(m.assetId);
-const tok = new ethers.Contract(m.marketToken, ERC20_ABI, provider);
-const sym = await tok.symbol().catch(() => "PERP");
-const bal = userAddr ? await tok.balanceOf(userAddr) : 0n;
-const ePx = userAddr ? await v19.userEntryPrice(id, userAddr) : 0n;
-const capPx = (tpOn && tpCapBps > 0n && ePx > 0n) ? (m.isLong ? (ePx * (10000n + tpCapBps)) / 10000n : (ePx * (10000n - tpCapBps)) / 10000n) : 0n;
-const [, , net, hitTP] = (userAddr && bal > 0n) ? await v19.quoteRedeemUser(id, userAddr, bal) : [0n, 0n, 0n, false];
-opts += <option value="${id}" data-token="${m.marketToken}">#${id} - ${sym} (${m.isLong ? "LONG" : "SHORT"} ${m.leverage}x)</option>;
-const tpTxt = ePx > 0n ? ${Number(ethers.formatUnits(ePx,18)).toFixed(2)} / ${Number(ethers.formatUnits(capPx,18)).toFixed(2)}${hitTP ? " (HIT)" : ""} : "-";
-rows += `
-#${id}
-${sym}
-m.isLong ? "LONG" : "SHORT" {m.leverage}x
-${Number(ethers.formatUnits(px,18)).toFixed(4)}
-${tpTxt}
-${Number(ethers.formatUnits(nav,18)).toFixed(4)}
-${Number(ethers.formatUnits(bal,18)).toFixed(4)}
-${Number(ethers.formatUnits(net,6)).toFixed(2)} INRP
-; } document.getElementById("marketsTable").innerHTML = rows ||No active markets yet.`;
-["mintMktSelect", "redeemMktSelect", "p2pMktSelect", "dexMktSelect"].forEach(elId => document.getElementById(elId).innerHTML = opts);
-if (mktAddr) {
-const mkt = new ethers.Contract(mktAddr, MKT_ABI, provider);
-const nextOrd = Number(await mkt.nextOrderId());
-let oRows = "";
-for (let oid = 1; oid < nextOrd; oid++) {
-const o = await mkt.orders(oid);
-if (!o.isActive) continue;
-oRows += `
-#${oid}
-o.isSellOrder ? "SELL (ASK)" : "BUY (BID)"
-{o.perpToken.slice(0,8)}...
-${Number(ethers.formatUnits(o.remainingTokens,18)).toFixed(4)}
-${Number(ethers.formatUnits(o.pricePerTokenINRP,18)).toFixed(4)}
-Fill Full
-; } document.getElementById("ordersTable").innerHTML = oRows ||No active P2P orders.`;
-}
-log("Data refreshed (0 gas).", "#34d399");
-} catch (e) { log("Refresh error: " + (e.shortMessage || e.message), "#f87171"); }
+ try {
+  const provider=getProvider(); const v19Addr=document.getElementById("cfgV19").value.trim();
+  const vaultAddr=document.getElementById("cfgVault").value.trim(); const mktAddr=document.getElementById("cfgMkt").value.trim(); const inrpAddr=document.getElementById("cfgInrp").value.trim();
+  if(!ethers.isAddress(v19Addr)) return;
+  const v19=new ethers.Contract(v19Addr,V19_ABI,provider);
+  const pool=await v19.totalPoolLiquidityINRP(); const reserve=await v19.availableInrpYield();
+  document.getElementById("kpiPool").innerText=Number(ethers.formatUnits(pool,6)).toLocaleString();
+  document.getElementById("kpiReserve").innerText=Number(ethers.formatUnits(reserve,6)).toLocaleString();
+  document.getElementById("anPool").innerText=ethers.formatUnits(pool,6); document.getElementById("anSeed").innerText=ethers.formatUnits(await v19.adminSeedReserveINRP(),6);
+  document.getElementById("anRes").innerText=ethers.formatUnits(reserve,6); document.getElementById("anCol").innerText=ethers.formatUnits(await v19.totalActiveCollateralINRP(),6);
+  const [borrow,funding,liq]=await Promise.all([v19.accruedBorrowFeesINRP(),v19.accruedFundingCutINRP(),v19.accruedLiquidationPenaltiesINRP()]);
+  document.getElementById("anAcc").innerText=`${ethers.formatUnits(borrow,6)} / ${ethers.formatUnits(funding,6)} / ${ethers.formatUnits(liq,6)}`;
+  let lp=0n, partner=0n;
+  if(userAddr) {
+   if(ethers.isAddress(inrpAddr)){const token=new ethers.Contract(inrpAddr,ERC20_ABI,provider); document.getElementById("kpiInrp").innerText=Number(ethers.formatUnits(await token.balanceOf(userAddr),6)).toFixed(2);}
+   const usdt=new ethers.Contract(BSC_USDT,ERC20_ABI,provider); document.getElementById("kpiUsdt").innerText=Number(ethers.formatUnits(await usdt.balanceOf(userAddr),18)).toFixed(2);
+   document.getElementById("stMyLp").innerText=ethers.formatUnits(await v19.lpBalancesINRP(userAddr),6)+" INRP";
+   if(ethers.isAddress(vaultAddr)){const vault=new ethers.Contract(vaultAddr,VAULT_ABI,provider); lp=await vault.pendingLpRewardsUSDT(userAddr); document.getElementById("stLpUsdt").innerText=ethers.formatUnits(lp,18)+" USDT"; const ref=await vault.userReferrer(userAddr); document.getElementById("stMyRef").innerText=ref===ethers.ZeroAddress?"None":ref; const p=await vault.partners(userAddr); partner=p.pendingUSDT; document.getElementById("stPartnerCode").innerText=p.isRegistered?p.code:"Not Registered"; document.getElementById("stPartnerUsdt").innerText=ethers.formatUnits(partner,18)+" USDT";}
+   document.getElementById("kpiRewards").innerText=Number(ethers.formatUnits(lp+partner,18)).toFixed(4);
+  }
+  const next=Number(await v19.nextMarketId()); const tp=await v19.takeProfitEnabled(); const cap=await v19.takeProfitCapBps(); let rows="", options="";
+  for(let id=1;id<next;id++){const m=await v19.getMarketInfo(id); if(!m.isActive) continue; const [nav,px]=await Promise.all([v19.getMarketNAV(id),v19.getEffectiveAssetPrice(m.assetId)]); const tok=new ethers.Contract(m.marketToken,ERC20_ABI,provider); const sym=await tok.symbol().catch(()=>"PERP"); const bal=userAddr?await tok.balanceOf(userAddr):0n; const entry=userAddr?await v19.userEntryPrice(id,userAddr):0n; const capPx=(tp&&cap>0n&&entry>0n)?(m.isLong?entry*(10000n+cap)/10000n:entry*(10000n-cap)/10000n):0n; const [, ,net,hit]=userAddr&&bal>0n?await v19.quoteRedeemUser(id,userAddr,bal):[0n,0n,0n,false]; const side=m.isLong?"LONG":"SHORT"; const entryTxt=entry>0n?`${Number(ethers.formatUnits(entry,18)).toFixed(2)} / ${Number(ethers.formatUnits(capPx,18)).toFixed(2)}${hit?" (HIT)":""}`:"-"; options+=`<option value="${id}" data-token="${m.marketToken}">#${id} - ${sym} (${side} ${m.leverage}x)</option>`; rows+=`<tr><td>${id}</td><td>${sym}</td><td>${side} ${m.leverage}x</td><td>${Number(ethers.formatUnits(px,18)).toFixed(4)}</td><td>${entryTxt}</td><td>${Number(ethers.formatUnits(nav,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(bal,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(net,6)).toFixed(2)} INRP</td></tr>`; }
+  document.getElementById("marketsTable").innerHTML=rows||'<tr><td colspan="8">No active markets yet.</td></tr>'; ["mintMktSelect","redeemMktSelect","p2pMktSelect","dexMktSelect"].forEach(id=>document.getElementById(id).innerHTML=options);
+  if(ethers.isAddress(mktAddr)){const mkt=new ethers.Contract(mktAddr,MKT_ABI,provider); const count=Number(await mkt.nextOrderId()); let orderRows=""; for(let id=1;id<count;id++){const o=await mkt.orders(id); if(!o.isActive)continue; orderRows+=`<tr><td>${id}</td><td>${o.isSellOrder?"SELL (ASK)":"BUY (BID)"}</td><td>${o.perpToken.slice(0,8)}...</td><td>${Number(ethers.formatUnits(o.remainingTokens,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(o.pricePerTokenINRP,18)).toFixed(4)}</td><td><button type="button" class="action" onclick="doFillOrder(${id})">Fill Full</button></td></tr>`;} document.getElementById("ordersTable").innerHTML=orderRows||'<tr><td colspan="6">No active P2P orders.</td></tr>'; }
+  log("Data refreshed (read-only).","#34d399");
+ } catch(e) { log("Refresh error: "+(e.shortMessage||e.message),"#f87171"); }
 }
 async function quoteMintUI() {
 try {
@@ -527,7 +460,7 @@ const amt = document.getElementById("mintAmt").value.trim();
 if (!mId || !amt) return;
 const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, getProvider());
 const [fee, appr, est] = await v19.quoteMint(mId, ethers.parseUnits(amt, 6));
-document.getElementById("mintQuote").innerText = ${ethers.formatUnits(fee,6)} INRP / ${ethers.formatUnits(appr,6)} INRP / ${Number(ethers.formatUnits(est,18)).toFixed(4)};
+document.getElementById("mintQuote").innerText = `${ethers.formatUnits(fee,6)} INRP / ${ethers.formatUnits(appr,6)} INRP / ${Number(ethers.formatUnits(est,18)).toFixed(4)}`;
 } catch {}
 }
 async function quoteRedeemUI() {
@@ -537,12 +470,12 @@ const amt = document.getElementById("redeemAmt").value.trim();
 if (!mId || !amt || !userAddr) return;
 const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, getProvider());
 const [gross, fee, net] = await v19.quoteRedeemUser(mId, userAddr, ethers.parseUnits(amt, 18));
-document.getElementById("redeemQuote").innerText = ${ethers.formatUnits(gross,6)} / ${ethers.formatUnits(fee,6)} / ${ethers.formatUnits(net,6)} INRP;
+document.getElementById("redeemQuote").innerText = `${ethers.formatUnits(gross,6)} / ${ethers.formatUnits(fee,6)} / ${ethers.formatUnits(net,6)} INRP`;
 } catch {}
 }
 async function doMint() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19Addr = document.getElementById("cfgV19").value.trim();
 const v19 = new ethers.Contract(v19Addr, V19_ABI, signer);
 const mId = Number(document.getElementById("mintMktSelect").value);
@@ -556,7 +489,7 @@ refreshAll();
 }
 async function doRedeem() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
 const mId = Number(document.getElementById("redeemMktSelect").value);
 const qty = ethers.parseUnits(document.getElementById("redeemAmt").value.trim(), 18);
@@ -568,7 +501,7 @@ refreshAll();
 }
 async function doCreateMarket() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
 await (await v19.createPerpMarket(toCodeBytes(document.getElementById("cmTicker").value), document.getElementById("cmName").value.trim(), document.getElementById("cmSym").value.trim(), document.getElementById("cmSide").value === "true", Number(document.getElementById("cmLev").value), toCodeBytes(document.getElementById("cmRef").value))).wait();
 log("New Perp Market deployed!", "#34d399");
@@ -577,7 +510,7 @@ refreshAll();
 }
 async function doPostOrder() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const mktAddr = document.getElementById("cfgMkt").value.trim();
 const mkt = new ethers.Contract(mktAddr, MKT_ABI, signer);
 const sel = document.getElementById("p2pMktSelect");
@@ -598,7 +531,7 @@ refreshAll();
 }
 async function doFillOrder(oid) {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const mktAddr = document.getElementById("cfgMkt").value.trim();
 const mkt = new ethers.Contract(mktAddr, MKT_ABI, signer);
 const ord = await mkt.orders(oid);
@@ -615,7 +548,7 @@ refreshAll();
 }
 async function doDexSwap() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const routerAddr = document.getElementById("cfgRouter").value.trim();
 const inrpAddr = document.getElementById("cfgInrp").value.trim();
 const sel = document.getElementById("dexMktSelect");
@@ -633,7 +566,7 @@ refreshAll();
 }
 async function doDexAddLp() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const routerAddr = document.getElementById("cfgRouter").value.trim();
 const inrpAddr = document.getElementById("cfgInrp").value.trim();
 const sel = document.getElementById("dexMktSelect");
@@ -649,7 +582,7 @@ log("PancakeSwap V2 LP added!", "#34d399");
 }
 async function doLpAdd() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19Addr = document.getElementById("cfgV19").value.trim();
 const amt = ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6);
 await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(v19Addr, amt)).wait();
@@ -660,7 +593,7 @@ refreshAll();
 }
 async function doLpRemove() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer)).removeLiquidity(ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6))).wait();
 log("LP INRP removed!", "#34d399");
 refreshAll();
@@ -668,7 +601,7 @@ refreshAll();
 }
 async function doClaimLp() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).claimLpRewardsUSDT()).wait();
 log("LP USDT rewards claimed!", "#34d399");
 refreshAll();
@@ -676,7 +609,7 @@ refreshAll();
 }
 async function doRegPartner() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).registerPartner(toCodeBytes(document.getElementById("regRefCode").value))).wait();
 log("Partner referral code registered!", "#34d399");
 refreshAll();
@@ -684,7 +617,7 @@ refreshAll();
 }
 async function doClaimPartner() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).claimPartnerRewardsUSDT()).wait();
 log("Partner USDT claimed!", "#34d399");
 refreshAll();
@@ -692,7 +625,7 @@ refreshAll();
 }
 async function doBindRef() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).bindReferrer(toCodeBytes(document.getElementById("bindRefCode").value))).wait();
 log("Referrer bound!", "#34d399");
 refreshAll();
@@ -700,7 +633,7 @@ refreshAll();
 }
 async function doAdminSeed(isDep) {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19Addr = document.getElementById("cfgV19").value.trim();
 const v19 = new ethers.Contract(v19Addr, V19_ABI, signer);
 const amt = ethers.parseUnits(document.getElementById("admSeedAmt").value.trim(), 6);
@@ -716,14 +649,14 @@ refreshAll();
 }
 async function doSetFeed() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 await (await (new ethers.Contract(document.getElementById("cfgOracle").value.trim(), ORACLE_ABI, signer)).setFeed(document.getElementById("admTicker").value.trim(), document.getElementById("admFeedAddr").value.trim())).wait();
 log("Oracle feed set!", "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doRegAsset() {
 try {
-if (!signer) return alert("Connect wallet first.");
+await requireWallet();
 const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
 const useOracle = document.getElementById("admOracleMode").value === "true";
 const fixedPx = useOracle ? 0n : ethers.parseUnits(document.getElementById("admFixedPx").value.trim() || "0", 18);
@@ -731,8 +664,9 @@ await (await v19.registerInrpBasePairsBatch([toCodeBytes(document.getElementById
 log("Asset registered in V19 (Mode 1)!", "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
+// Expose functions used by the existing inline UI controls.
+Object.assign(window,{showTab,refreshAll,connectInjected,connectWalletConnect,saveConfig,resetConfig,quoteMintUI,quoteRedeemUI,doMint,doRedeem,doCreateMarket,doPostOrder,doFillOrder,doDexSwap,doDexAddLp,doLpAdd,doLpRemove,doClaimLp,doRegPartner,doClaimPartner,doBindRef,doAdminSeed,doSetFeed,doRegAsset});
 loadSavedConfig();
-if (window.parent !== window) connectInjected();
 function showTab(idx) {
 document.querySelectorAll(".tab-btn").forEach(function(b, i) { b.classList.toggle("active", i === idx); });
 document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.toggle("active", i === idx); });
