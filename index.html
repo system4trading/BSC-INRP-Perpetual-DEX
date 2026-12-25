@@ -300,8 +300,8 @@ let userAddr = null;
 // owners approve/execute proposals in the Safe UI (not with an EOA private key).
 let safeSdk = null;
 let safeInfo = null;
-let safeContext = false;
-let browserWalletProvider = null;
+let safeMode = false;
+let chainId = null;
 
 const V19_ABI = [
 "function nextMarketId() view returns (uint256)",
@@ -391,35 +391,34 @@ function resetConfig() {
 localStorage.removeItem("inrp_v19_cfg");
 location.reload();
 }
-// Safe Apps SDK integration + standard EIP-1193 wallet connectors.
-async function loadSafeSdk() {
-  if (safeSdk) return safeSdk;
-  const sdkMod = await import("https://esm.sh/@safe-global/safe-apps-sdk@9.1.0");
-  const SafeAppsSDK = sdkMod.default || sdkMod.SafeAppsSDK;
-  if (!SafeAppsSDK) throw new Error("Safe Apps SDK could not be loaded.");
-  safeSdk = new SafeAppsSDK({ allowedDomains: [/^app\.safe\.global$/] });
-  return safeSdk;
-}
-
+// Safe Apps integration follows the working INRP Adapter V3 reference:
+// detect with SafeAppsSDK.safe.getInfo(), use the Safe address as account,
+// keep READ_PROVIDER for reads, and submit writes through safeSdk.txs.send().
 async function detectSafeApp() {
   try {
-    const sdk = await loadSafeSdk();
-    // Outside Safe, getInfo will not receive a response. Keep detection bounded.
-    const info = await Promise.race([
-      sdk.safe.getInfo(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Safe context not detected")), 2200))
-    ]);
-    if (!info || !info.safeAddress || !info.chainId) return false;
+    const { default: SafeAppsSDK } =
+      await import("https://esm.sh/@safe-global/safe-apps-sdk@9.0.0");
+
+    const sdk = new SafeAppsSDK();
+    const info = await sdk.safe.getInfo();
+    if (!info || !info.safeAddress) return false;
+
+    safeSdk = sdk;
     safeInfo = info;
-    safeContext = true;
-    const chain = Number(info.chainId);
-    if (chain !== BSC_CHAIN_ID) {
-      document.getElementById("walletLbl").innerText =
-        "Safe detected · Wrong chain (" + chain + ") — switch Safe to BSC";
-      log("Safe detected, but its active chain is " + chain + ". Switch the Safe to BNB Smart Chain (56).", "#f87171");
-      return true;
+    window.safeAddress = info.safeAddress;
+    userAddr = ethers.getAddress(info.safeAddress);
+    safeMode = true;
+    chainId = Number(info.chainId);
+
+    signer = null;
+    activeEip1193 = null;
+    document.getElementById("walletLbl").innerText = "Safe Multisig: " + userAddr;
+    log("Safe{Wallet} Custom App connected: " + userAddr, "#34d399");
+
+    if (chainId !== BSC_CHAIN_ID) {
+      log("Safe is on chain " + chainId + ". Switch the Safe to BNB Smart Chain (56).", "#f87171");
     }
-    await connectSafeApp();
+    refreshAll();
     return true;
   } catch (_) {
     return false;
@@ -427,79 +426,21 @@ async function detectSafeApp() {
 }
 
 async function connectSafeApp() {
-  try {
-    const sdk = await loadSafeSdk();
-    const info = safeInfo || await sdk.safe.getInfo();
-    if (!info || !info.safeAddress) throw new Error("Safe context was not returned. Open this URL from Safe → Apps.");
-    safeInfo = info;
-    safeContext = true;
-
-    if (Number(info.chainId) !== BSC_CHAIN_ID) {
-      signer = null;
-      userAddr = null;
-      activeEip1193 = null;
-      document.getElementById("walletLbl").innerText =
-        "Safe detected · Switch Safe to BSC (56)";
-      throw new Error("Safe is connected to chain " + info.chainId + ". Change the Safe network to BNB Smart Chain (56) in Safe; this app cannot switch the Safe network itself.");
-    }
-
-    const providerMod = await import("https://esm.sh/@safe-global/safe-apps-provider@0.18.6");
-    const SafeAppProvider = providerMod.SafeAppProvider || providerMod.default;
-    if (!SafeAppProvider) throw new Error("Safe Apps provider could not be loaded.");
-
-    const safeProvider = new SafeAppProvider(info, sdk);
-    const bp = new ethers.BrowserProvider(safeProvider, "any");
-    const safeSigner = await bp.getSigner();
-    const signerAddress = await safeSigner.getAddress();
-
-    signer = safeSigner;
-    userAddr = info.safeAddress;
-    activeEip1193 = safeProvider;
-    browserWalletProvider = bp;
-
-    // Ethers sees a Safe proposal hash as the submitted hash. It is not an
-    // on-chain transaction hash. Wait for Safe execution, then fetch the real
-    // receipt from the configured BSC RPC before allowing sequential steps
-    // (e.g. token approval followed by a mint) to continue.
-    const rpcProvider = getProvider();
-    bp.waitForTransaction = async (safeTxHash, confirmations = 1, timeout = 0) => {
-      const started = Date.now();
-      log("Safe transaction proposed: " + safeTxHash + ". Waiting for owner approval and execution in Safe…", "#fbbf24");
-      while (Date.now() - started < 30 * 60 * 1000) {
-        let detail = null;
-        try { detail = await sdk.txs.getBySafeTxHash(safeTxHash); } catch (_) {}
-        if (detail) {
-          const status = String(detail.txStatus || "").toUpperCase();
-          if (status === "CANCELLED" || status === "FAILED" || detail.isExecuted === false && detail.failed === true) {
-            throw new Error("The Safe transaction was " + status.toLowerCase() + ".");
-          }
-          if (detail.txHash) {
-            log("Safe transaction executed on-chain: " + detail.txHash, "#34d399");
-            return await rpcProvider.waitForTransaction(detail.txHash, confirmations, timeout);
-          }
-        }
-        await new Promise(resolve => setTimeout(resolve, 4000));
-      }
-      throw new Error("Safe proposal is still pending. Check the Safe transaction queue and retry the app action after it has executed.");
-    };
-
-    document.getElementById("walletLbl").innerText = "Safe: " + info.safeAddress;
-    log("Safe detected and connected on BNB Smart Chain: " + info.safeAddress, "#34d399");
-    refreshAll();
-  } catch (e) {
-    log("Safe connection error: " + (e.shortMessage || e.message), "#f87171");
+  const found = await detectSafeApp();
+  if (!found) {
+    log("Safe was not detected. Open this hosted URL from Safe → Apps → Add Custom App.", "#f87171");
   }
 }
 
 async function ensureBscNetwork(eip1193) {
-  if (safeContext) {
-    if (!safeInfo || Number(safeInfo.chainId) !== BSC_CHAIN_ID) {
+  if (safeMode) {
+    if (Number(chainId) !== BSC_CHAIN_ID) {
       throw new Error("Switch the Safe network to BNB Smart Chain (chain ID 56) in the Safe interface.");
     }
     return;
   }
-  const chainId = await eip1193.request({ method: "eth_chainId" });
-  if (String(chainId).toLowerCase() === BSC_CHAIN_HEX) return;
+  const current = await eip1193.request({ method: "eth_chainId" });
+  if (String(current).toLowerCase() === BSC_CHAIN_HEX) return;
   try {
     await eip1193.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_CHAIN_HEX }] });
   } catch (err) {
@@ -515,14 +456,14 @@ async function ensureBscNetwork(eip1193) {
 }
 
 async function setConnectedProvider(eip1193, label) {
-  safeContext = false;
+  safeMode = false;
   safeInfo = null;
   await ensureBscNetwork(eip1193);
   const browserProvider = new ethers.BrowserProvider(eip1193, "any");
   signer = await browserProvider.getSigner();
   userAddr = await signer.getAddress();
   activeEip1193 = eip1193;
-  browserWalletProvider = browserProvider;
+  chainId = BSC_CHAIN_ID;
   document.getElementById("walletLbl").innerText = label + ": " + userAddr;
   log(label + " connected on BNB Smart Chain: " + userAddr, "#34d399");
   if (eip1193.on) {
@@ -532,23 +473,19 @@ async function setConnectedProvider(eip1193, label) {
         document.getElementById("walletLbl").innerText = "Not Connected";
       } else {
         const p = new ethers.BrowserProvider(eip1193, "any");
-        signer = await p.getSigner(); userAddr = await signer.getAddress();
-        browserWalletProvider = p;
+        signer = await p.getSigner();
+        userAddr = await signer.getAddress();
         document.getElementById("walletLbl").innerText = label + ": " + userAddr;
       }
       refreshAll();
     });
-    eip1193.on("chainChanged", async () => {
-      try {
-        await ensureBscNetwork(eip1193);
-        const p = new ethers.BrowserProvider(eip1193, "any");
-        signer = await p.getSigner(); userAddr = await signer.getAddress();
-        browserWalletProvider = p;
-        refreshAll();
-      } catch (_) {
+    eip1193.on("chainChanged", async id => {
+      chainId = Number(id);
+      if (chainId !== BSC_CHAIN_ID) {
         signer = null;
         log("Switch wallet back to BNB Smart Chain (56).", "#f87171");
       }
+      refreshAll();
     });
   }
   refreshAll();
@@ -556,12 +493,12 @@ async function setConnectedProvider(eip1193, label) {
 
 async function connectInjected() {
   try {
-    if (safeContext) {
-      log("Safe is already the active wallet. Use the Safe interface to approve transactions.", "#fbbf24");
+    if (safeMode) {
+      log("Safe is already the active wallet. Transactions must be approved in Safe.", "#fbbf24");
       return;
     }
     const eth = window.ethereum;
-    if (!eth) return alert("No injected wallet found. Open this app in MetaMask, Rabby, Trust Wallet, or a compatible wallet browser.");
+    if (!eth) return alert("No injected wallet found. Open in MetaMask/Rabby or inside Safe{Wallet}.");
     const providers = Array.isArray(eth.providers) ? eth.providers : [eth];
     const chosen = providers.find(p => p.isMetaMask) || providers[0];
     await chosen.request({ method: "eth_requestAccounts" });
@@ -573,7 +510,7 @@ async function connectInjected() {
 
 async function connectWalletConnect() {
   try {
-    if (safeContext) {
+    if (safeMode) {
       log("Safe is already the active wallet. WalletConnect is not needed inside Safe.", "#fbbf24");
       return;
     }
@@ -593,12 +530,57 @@ async function connectWalletConnect() {
 }
 function getProvider() { return new ethers.JsonRpcProvider(document.getElementById("cfgRpc").value.trim()); }
 async function requireWallet() {
-  if (!signer || !activeEip1193) throw new Error("Connect your wallet first.");
-  await ensureBscNetwork(activeEip1193);
-  if (!safeContext) {
-    const net = await activeEip1193.request({ method: "eth_chainId" });
-    if (String(net).toLowerCase() !== BSC_CHAIN_HEX) throw new Error("Wallet must be on BNB Smart Chain (chain ID 56).");
+  if (!userAddr) throw new Error("Connect a wallet first.");
+  if (safeMode) {
+    if (!safeSdk || !safeSdk.txs || typeof safeSdk.txs.send !== "function") {
+      throw new Error("Safe transaction API is unavailable.");
+    }
+    if (Number(chainId) !== BSC_CHAIN_ID) {
+      throw new Error("Switch the Safe to BNB Smart Chain (chain ID 56).");
+    }
+    return;
   }
+  if (!signer || !activeEip1193) throw new Error("Wallet signer is unavailable.");
+  await ensureBscNetwork(activeEip1193);
+  const net = await activeEip1193.request({ method: "eth_chainId" });
+  if (String(net).toLowerCase() !== BSC_CHAIN_HEX) {
+    throw new Error("Wallet must be on BNB Smart Chain (chain ID 56).");
+  }
+}
+
+async function sendCalls(calls) {
+  await requireWallet();
+  if (!Array.isArray(calls) || calls.length === 0) throw new Error("No transactions were provided.");
+
+  const txs = calls.map(call => ({
+    to: ethers.getAddress(call.to),
+    value: String(call.value ?? "0"),
+    data: call.data
+  }));
+
+  if (safeMode) {
+    const result = await safeSdk.txs.send({ txs });
+    const safeTxHash = result && (result.safeTxHash || result.txHash);
+    log("Safe transaction proposal submitted" + (safeTxHash ? ": " + safeTxHash : "") + ". Review and execute it in Safe.", "#fbbf24");
+    return result;
+  }
+
+  for (let i = 0; i < txs.length; i++) {
+    const tx = await signer.sendTransaction({
+      to: txs[i].to,
+      value: BigInt(txs[i].value),
+      data: txs[i].data
+    });
+    log("Transaction sent: " + tx.hash, "#fbbf24");
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) throw new Error("Transaction " + (i + 1) + " failed.");
+  }
+  return true;
+}
+
+function encodeCall(address, abi, method, args = []) {
+  const iface = new ethers.Interface(abi);
+  return { to: address, value: "0", data: iface.encodeFunctionData(method, args) };
 }
 function toCodeBytes(str) { return str.trim() ? ethers.keccak256(ethers.toUtf8Bytes(str.trim())) : ethers.ZeroHash; }
 async function refreshAll() {
@@ -651,201 +633,210 @@ document.getElementById("redeemQuote").innerText = `${ethers.formatUnits(gross,6
 }
 async function doMint() {
 try {
-await requireWallet();
-const v19Addr = document.getElementById("cfgV19").value.trim();
-const v19 = new ethers.Contract(v19Addr, V19_ABI, signer);
-const mId = Number(document.getElementById("mintMktSelect").value);
-const dep = ethers.parseUnits(document.getElementById("mintAmt").value.trim(), 6);
-const [, appr, est] = await v19.quoteMint(mId, dep);
-await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(v19Addr, appr)).wait();
-await (await v19.mintPerpTokens(mId, dep, (est * 97n) / 100n, toCodeBytes(document.getElementById("mintRef").value))).wait();
-log("Perp tokens minted!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const inrpAddr = document.getElementById("cfgInrp").value.trim();
+  const mId = Number(document.getElementById("mintMktSelect").value);
+  const dep = ethers.parseUnits(document.getElementById("mintAmt").value.trim(), 6);
+  const readV19 = new ethers.Contract(v19Addr, V19_ABI, getProvider());
+  const [, appr, est] = await readV19.quoteMint(mId, dep);
+  const calls = [
+    encodeCall(inrpAddr, ERC20_ABI, "approve", [v19Addr, appr]),
+    encodeCall(v19Addr, V19_ABI, "mintPerpTokens", [mId, dep, (est * 97n) / 100n, toCodeBytes(document.getElementById("mintRef").value)])
+  ];
+  await sendCalls(calls);
+  log(safeMode ? "Mint proposal submitted to Safe." : "Perp tokens minted!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doRedeem() {
 try {
-await requireWallet();
-const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
-const mId = Number(document.getElementById("redeemMktSelect").value);
-const qty = ethers.parseUnits(document.getElementById("redeemAmt").value.trim(), 18);
-const [, , net] = await v19.quoteRedeemUser(mId, userAddr, qty);
-await (await v19.redeemPerpTokens(mId, qty, (net * 97n) / 100n)).wait();
-log("Redeemed for INRP!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const mId = Number(document.getElementById("redeemMktSelect").value);
+  const qty = ethers.parseUnits(document.getElementById("redeemAmt").value.trim(), 18);
+  const readV19 = new ethers.Contract(v19Addr, V19_ABI, getProvider());
+  const [, , net] = await readV19.quoteRedeemUser(mId, userAddr, qty);
+  await sendCalls([encodeCall(v19Addr, V19_ABI, "redeemPerpTokens", [mId, qty, (net * 97n) / 100n])]);
+  log(safeMode ? "Redeem proposal submitted to Safe." : "Redeemed for INRP!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doCreateMarket() {
 try {
-await requireWallet();
-const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
-await (await v19.createPerpMarket(toCodeBytes(document.getElementById("cmTicker").value), document.getElementById("cmName").value.trim(), document.getElementById("cmSym").value.trim(), document.getElementById("cmSide").value === "true", Number(document.getElementById("cmLev").value), toCodeBytes(document.getElementById("cmRef").value))).wait();
-log("New Perp Market deployed!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const args = [toCodeBytes(document.getElementById("cmTicker").value), document.getElementById("cmName").value.trim(), document.getElementById("cmSym").value.trim(), document.getElementById("cmSide").value === "true", Number(document.getElementById("cmLev").value), toCodeBytes(document.getElementById("cmRef").value)];
+  await sendCalls([encodeCall(v19Addr, V19_ABI, "createPerpMarket", args)]);
+  log(safeMode ? "Market creation proposed in Safe." : "New Perp Market deployed!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doPostOrder() {
 try {
-await requireWallet();
-const mktAddr = document.getElementById("cfgMkt").value.trim();
-const mkt = new ethers.Contract(mktAddr, MKT_ABI, signer);
-const sel = document.getElementById("p2pMktSelect");
-const tokAddr = sel.options[sel.selectedIndex].dataset.token;
-const isSell = document.getElementById("p2pSide").value === "true";
-const qty = ethers.parseUnits(document.getElementById("p2pQty").value.trim(), 18);
-const px = ethers.parseUnits(document.getElementById("p2pPrice").value.trim(), 18);
-if (isSell) {
-await (await (new ethers.Contract(tokAddr, ERC20_ABI, signer)).approve(mktAddr, qty)).wait();
-} else {
-const maxInrp = (((qty * px) / 10n**18n) * 10200n) / 10000n;
-await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(mktAddr, maxInrp)).wait();
-}
-await (await mkt.createLimitOrder(tokAddr, isSell, qty, px, 86400 * 7, ethers.ZeroHash)).wait();
-log("P2P Limit Order posted!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const mktAddr = document.getElementById("cfgMkt").value.trim();
+  const sel = document.getElementById("p2pMktSelect");
+  const tokAddr = sel.options[sel.selectedIndex].dataset.token;
+  const isSell = document.getElementById("p2pSide").value === "true";
+  const qty = ethers.parseUnits(document.getElementById("p2pQty").value.trim(), 18);
+  const px = ethers.parseUnits(document.getElementById("p2pPrice").value.trim(), 18);
+  const tokenAddr = isSell ? tokAddr : document.getElementById("cfgInrp").value.trim();
+  const allowance = isSell ? qty : ((((qty * px) / 10n**18n) * 10200n) / 10000n);
+  const calls = [encodeCall(tokenAddr, ERC20_ABI, "approve", [mktAddr, allowance])];
+  calls.push(encodeCall(mktAddr, MKT_ABI, "createLimitOrder", [tokAddr, isSell, qty, px, 86400 * 7, ethers.ZeroHash]));
+  await sendCalls(calls);
+  log(safeMode ? "P2P order proposal submitted to Safe." : "P2P Limit Order posted!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doFillOrder(oid) {
 try {
-await requireWallet();
-const mktAddr = document.getElementById("cfgMkt").value.trim();
-const mkt = new ethers.Contract(mktAddr, MKT_ABI, signer);
-const ord = await mkt.orders(oid);
-if (ord.isSellOrder) {
-const [, buyerReq] = await mkt.quoteFillOrder(oid, ord.remainingTokens);
-await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(mktAddr, buyerReq)).wait();
-} else {
-await (await (new ethers.Contract(ord.perpToken, ERC20_ABI, signer)).approve(mktAddr, ord.remainingTokens)).wait();
-}
-await (await mkt.fillOrder(oid, ord.remainingTokens, ethers.ZeroHash)).wait();
-log("Order #" + oid + " filled!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const mktAddr = document.getElementById("cfgMkt").value.trim();
+  const readMkt = new ethers.Contract(mktAddr, MKT_ABI, getProvider());
+  const ord = await readMkt.orders(oid);
+  const calls = [];
+  if (ord.isSellOrder) {
+    const [, buyerReq] = await readMkt.quoteFillOrder(oid, ord.remainingTokens);
+    calls.push(encodeCall(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, "approve", [mktAddr, buyerReq]));
+  } else {
+    calls.push(encodeCall(ord.perpToken, ERC20_ABI, "approve", [mktAddr, ord.remainingTokens]));
+  }
+  calls.push(encodeCall(mktAddr, MKT_ABI, "fillOrder", [oid, ord.remainingTokens, ethers.ZeroHash]));
+  await sendCalls(calls);
+  log(safeMode ? "Order fill proposed in Safe." : "Order #" + oid + " filled!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doDexSwap() {
 try {
-await requireWallet();
-const routerAddr = document.getElementById("cfgRouter").value.trim();
-const inrpAddr = document.getElementById("cfgInrp").value.trim();
-const sel = document.getElementById("dexMktSelect");
-const tokAddr = sel.options[sel.selectedIndex].dataset.token;
-const isBuy = document.getElementById("dexDir").value === "buy";
-const amtIn = ethers.parseUnits(document.getElementById("dexSwapIn").value.trim(), isBuy ? 6 : 18);
-const tokenIn = isBuy ? inrpAddr : tokAddr;
-const path = isBuy ? [inrpAddr, tokAddr] : [tokAddr, inrpAddr];
-await (await (new ethers.Contract(tokenIn, ERC20_ABI, signer)).approve(routerAddr, amtIn)).wait();
-const router = new ethers.Contract(routerAddr, ROUTER_ABI, signer);
-await (await router.swapExactTokensForTokensSupportingFeeOnTransferTokens(amtIn, 0, path, userAddr, Math.floor(Date.now()/1000) + 600)).wait();
-log("PancakeSwap V2 swap executed!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const routerAddr = document.getElementById("cfgRouter").value.trim();
+  const inrpAddr = document.getElementById("cfgInrp").value.trim();
+  const sel = document.getElementById("dexMktSelect");
+  const tokAddr = sel.options[sel.selectedIndex].dataset.token;
+  const isBuy = document.getElementById("dexDir").value === "buy";
+  const amtIn = ethers.parseUnits(document.getElementById("dexSwapIn").value.trim(), isBuy ? 6 : 18);
+  const tokenIn = isBuy ? inrpAddr : tokAddr;
+  const path = isBuy ? [inrpAddr, tokAddr] : [tokAddr, inrpAddr];
+  const calls = [
+    encodeCall(tokenIn, ERC20_ABI, "approve", [routerAddr, amtIn]),
+    encodeCall(routerAddr, ROUTER_ABI, "swapExactTokensForTokensSupportingFeeOnTransferTokens", [amtIn, 0, path, userAddr, Math.floor(Date.now()/1000) + 600])
+  ];
+  await sendCalls(calls);
+  log(safeMode ? "Swap proposed in Safe." : "PancakeSwap V2 swap executed!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doDexAddLp() {
 try {
-await requireWallet();
-const routerAddr = document.getElementById("cfgRouter").value.trim();
-const inrpAddr = document.getElementById("cfgInrp").value.trim();
-const sel = document.getElementById("dexMktSelect");
-const tokAddr = sel.options[sel.selectedIndex].dataset.token;
-const perpAmt = ethers.parseUnits(document.getElementById("dexLpPerp").value.trim(), 18);
-const inrpAmt = ethers.parseUnits(document.getElementById("dexLpInrp").value.trim(), 6);
-await (await (new ethers.Contract(tokAddr, ERC20_ABI, signer)).approve(routerAddr, perpAmt)).wait();
-await (await (new ethers.Contract(inrpAddr, ERC20_ABI, signer)).approve(routerAddr, inrpAmt)).wait();
-const router = new ethers.Contract(routerAddr, ROUTER_ABI, signer);
-await (await router.addLiquidity(tokAddr, inrpAddr, perpAmt, inrpAmt, 0, 0, userAddr, Math.floor(Date.now()/1000) + 600)).wait();
-log("PancakeSwap V2 LP added!", "#34d399");
+  await requireWallet();
+  const routerAddr = document.getElementById("cfgRouter").value.trim();
+  const inrpAddr = document.getElementById("cfgInrp").value.trim();
+  const sel = document.getElementById("dexMktSelect");
+  const tokAddr = sel.options[sel.selectedIndex].dataset.token;
+  const perpAmt = ethers.parseUnits(document.getElementById("dexLpPerp").value.trim(), 18);
+  const inrpAmt = ethers.parseUnits(document.getElementById("dexLpInrp").value.trim(), 6);
+  const calls = [
+    encodeCall(tokAddr, ERC20_ABI, "approve", [routerAddr, perpAmt]),
+    encodeCall(inrpAddr, ERC20_ABI, "approve", [routerAddr, inrpAmt]),
+    encodeCall(routerAddr, ROUTER_ABI, "addLiquidity", [tokAddr, inrpAddr, perpAmt, inrpAmt, 0, 0, userAddr, Math.floor(Date.now()/1000) + 600])
+  ];
+  await sendCalls(calls);
+  log(safeMode ? "Liquidity addition proposed in Safe." : "PancakeSwap V2 LP added!", safeMode ? "#fbbf24" : "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doLpAdd() {
 try {
-await requireWallet();
-const v19Addr = document.getElementById("cfgV19").value.trim();
-const amt = ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6);
-await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(v19Addr, amt)).wait();
-await (await (new ethers.Contract(v19Addr, V19_ABI, signer)).addLiquidity(amt)).wait();
-log("LP INRP added!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const amt = ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6);
+  const calls = [
+    encodeCall(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, "approve", [v19Addr, amt]),
+    encodeCall(v19Addr, V19_ABI, "addLiquidity", [amt])
+  ];
+  await sendCalls(calls);
+  log(safeMode ? "LP addition proposed in Safe." : "LP INRP added!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doLpRemove() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer)).removeLiquidity(ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6))).wait();
-log("LP INRP removed!", "#34d399");
-refreshAll();
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgV19").value.trim(), V19_ABI, "removeLiquidity", [ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6)])]);
+  log(safeMode ? "LP removal proposed in Safe." : "LP INRP removed!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doClaimLp() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).claimLpRewardsUSDT()).wait();
-log("LP USDT rewards claimed!", "#34d399");
-refreshAll();
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgVault").value.trim(), VAULT_ABI, "claimLpRewardsUSDT")]);
+  log(safeMode ? "LP reward claim proposed in Safe." : "LP USDT rewards claimed!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doRegPartner() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).registerPartner(toCodeBytes(document.getElementById("regRefCode").value))).wait();
-log("Partner referral code registered!", "#34d399");
-refreshAll();
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgVault").value.trim(), VAULT_ABI, "registerPartner", [toCodeBytes(document.getElementById("regRefCode").value)])]);
+  log(safeMode ? "Partner registration proposed in Safe." : "Partner referral code registered!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doClaimPartner() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).claimPartnerRewardsUSDT()).wait();
-log("Partner USDT claimed!", "#34d399");
-refreshAll();
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgVault").value.trim(), VAULT_ABI, "claimPartnerRewardsUSDT")]);
+  log(safeMode ? "Partner reward claim proposed in Safe." : "Partner USDT claimed!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doBindRef() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgVault").value.trim(), VAULT_ABI, signer)).bindReferrer(toCodeBytes(document.getElementById("bindRefCode").value))).wait();
-log("Referrer bound!", "#34d399");
-refreshAll();
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgVault").value.trim(), VAULT_ABI, "bindReferrer", [toCodeBytes(document.getElementById("bindRefCode").value)])]);
+  log(safeMode ? "Referrer binding proposed in Safe." : "Referrer bound!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doAdminSeed(isDep) {
 try {
-await requireWallet();
-const v19Addr = document.getElementById("cfgV19").value.trim();
-const v19 = new ethers.Contract(v19Addr, V19_ABI, signer);
-const amt = ethers.parseUnits(document.getElementById("admSeedAmt").value.trim(), 6);
-if (isDep) {
-await (await (new ethers.Contract(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, signer)).approve(v19Addr, amt)).wait();
-await (await v19.depositFeeReserveSeed(amt)).wait();
-} else {
-await (await v19.withdrawFeeReserveSeed(amt)).wait();
-}
-log("Admin Seed updated!", "#34d399");
-refreshAll();
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const amt = ethers.parseUnits(document.getElementById("admSeedAmt").value.trim(), 6);
+  const calls = [];
+  if (isDep) calls.push(encodeCall(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, "approve", [v19Addr, amt]));
+  calls.push(encodeCall(v19Addr, V19_ABI, isDep ? "depositFeeReserveSeed" : "withdrawFeeReserveSeed", [amt]));
+  await sendCalls(calls);
+  log(safeMode ? "Admin seed update proposed in Safe." : "Admin Seed updated!", safeMode ? "#fbbf24" : "#34d399");
+  refreshAll();
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doSetFeed() {
 try {
-await requireWallet();
-await (await (new ethers.Contract(document.getElementById("cfgOracle").value.trim(), ORACLE_ABI, signer)).setFeed(document.getElementById("admTicker").value.trim(), document.getElementById("admFeedAddr").value.trim())).wait();
-log("Oracle feed set!", "#34d399");
+  await requireWallet();
+  await sendCalls([encodeCall(document.getElementById("cfgOracle").value.trim(), ORACLE_ABI, "setFeed", [document.getElementById("admTicker").value.trim(), document.getElementById("admFeedAddr").value.trim()])]);
+  log(safeMode ? "Oracle feed update proposed in Safe." : "Oracle feed set!", safeMode ? "#fbbf24" : "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 async function doRegAsset() {
 try {
-await requireWallet();
-const v19 = new ethers.Contract(document.getElementById("cfgV19").value.trim(), V19_ABI, signer);
-const useOracle = document.getElementById("admOracleMode").value === "true";
-const fixedPx = useOracle ? 0n : ethers.parseUnits(document.getElementById("admFixedPx").value.trim() || "0", 18);
-await (await v19.registerInrpBasePairsBatch([toCodeBytes(document.getElementById("admTicker").value)], [useOracle], [fixedPx], 11574074074, 1)).wait();
-log("Asset registered in V19 (Mode 1)!", "#34d399");
+  await requireWallet();
+  const v19Addr = document.getElementById("cfgV19").value.trim();
+  const useOracle = document.getElementById("admOracleMode").value === "true";
+  const fixedPx = useOracle ? 0n : ethers.parseUnits(document.getElementById("admFixedPx").value.trim() || "0", 18);
+  await sendCalls([encodeCall(v19Addr, V19_ABI, "registerInrpBasePairsBatch", [[toCodeBytes(document.getElementById("admTicker").value)], [useOracle], [fixedPx], 11574074074, 1])]);
+  log(safeMode ? "Asset registration proposed in Safe." : "Asset registered in V19 (Mode 1)!", safeMode ? "#fbbf24" : "#34d399");
 } catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
 }
 // Expose functions used by the existing inline UI controls.
 Object.assign(window,{showTab,refreshAll,connectSafeApp,connectInjected,connectWalletConnect,saveConfig,resetConfig,quoteMintUI,quoteRedeemUI,doMint,doRedeem,doCreateMarket,doPostOrder,doFillOrder,doDexSwap,doDexAddLp,doLpAdd,doLpRemove,doClaimLp,doRegPartner,doClaimPartner,doBindRef,doAdminSeed,doSetFeed,doRegAsset});
 loadSavedConfig();
-// Safe requires automatic selection as soon as the app is opened inside its iframe.
+// Safe Apps must auto-connect when opened in the Safe Apps iframe.
 detectSafeApp().then(found => {
-  if (!found) log("Safe context not detected. Use an injected wallet or WalletConnect when opening outside Safe.", "#94a3b8");
+  if (!found) log("Safe context not detected. Outside Safe, connect an injected wallet or WalletConnect.", "#94a3b8");
 });
 function showTab(idx) {
 document.querySelectorAll(".tab-btn").forEach(function(b, i) { b.classList.toggle("active", i === idx); });
