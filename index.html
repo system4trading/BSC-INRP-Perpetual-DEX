@@ -195,29 +195,59 @@ INRprime <span style="color:#0f172a;">PERP DEX</span>
 </div>
 </div>
 
+
 <!-- TAB 3: CREATE PERP TOKEN -->
 <div class="tab-panel" id="tab2">
+<div class="card">
+<h3>Supported Underlying Assets &amp; Live Oracle Prices</h3>
+<p style="font-size:12px; color:#94a3b8; margin-top:-4px;">
+Click <strong>Select</strong> on any live asset below to auto-fill the market creator, or trade existing markets in Tab 1.
+</p>
+<table>
+<thead>
+<tr><th>Ticker</th><th>Category</th><th>Schedule</th><th>Live Reference Price</th><th>Oracle Status</th><th>Action</th></tr>
+</thead>
+<tbody id="supportedAssetsTable">
+<tr><td colspan="6">Click Refresh Data to load live oracle prices.</td></tr>
+</tbody>
+</table>
+</div>
+
 <div class="card">
 <h3>Deploy New Transferable BEP-20 Perpetual Market</h3>
 <div class="grid">
 <div>
-<label>Underlying Base Ticker (e.g. BTC, ETH, BNB, USDT, BTC/ETH)</label>
-<input id="cmTicker" placeholder="BTC" />
-<label>Token Name</label>
+<label>Select Registered Base Ticker</label>
+<select id="cmTicker" onchange="autoFillMarketMeta()">
+<option value="BTC">BTC (Bitcoin)</option>
+<option value="ETH">ETH (Ethereum)</option>
+<option value="BNB">BNB (BNB)</option>
+<option value="PAXG">PAXG (Tokenized Gold)</option>
+<option value="USDT">USDT</option>
+<option value="XAU">XAU (Gold)</option>
+<option value="EUR">EUR</option>
+<option value="JPY">JPY</option>
+<option value="QQQ">QQQ (Nasdaq-100 ETF)</option>
+<option value="BTC/ETH">BTC/ETH Cross</option>
+</select>
+<label>Perpetual Token Name</label>
 <input id="cmName" placeholder="BTC 10x Long" />
-<label>Token Symbol</label>
+<label>Perpetual Token Symbol</label>
 <input id="cmSym" placeholder="BTC10L" />
 </div>
 <div>
-<label>Direction</label>
-<select id="cmSide"><option value="true">Long (Bullish)</option><option value="false">Short (Bearish)</option></select>
-<label>Leverage Multiplier (1x - 100x)</label>
-<input id="cmLev" type="number" value="10" min="1" max="100" />
+<label>Position Side</label>
+<select id="cmSide" onchange="autoFillMarketMeta()">
+<option value="true">Long</option>
+<option value="false">Short</option>
+</select>
+<label>Leverage (1–100x)</label>
+<input id="cmLev" type="number" min="1" max="100" value="10" onchange="autoFillMarketMeta()" />
 <label>Optional Referral Code</label>
-<input id="cmRef" placeholder="Optional" />
+<input id="cmRef" placeholder="ALICE2026" />
+<button type="button" class="action green" onclick="doCreateMarket()">Deploy Perpetual Market</button>
 </div>
 </div>
-<button type="button" class="action green" onclick="doCreateMarket()">Create BEP-20 Perp Market</button>
 </div>
 </div>
 
@@ -333,6 +363,8 @@ const V19_ABI = [
 "function accruedFundingCutINRP() view returns (uint256)",
 "function accruedLiquidationPenaltiesINRP() view returns (uint256)",
 "function lpBalancesINRP(address) view returns (uint256)",
+"function paused() view returns (bool)",
+"function blacklisted(address) view returns (bool)",
 "function takeProfitEnabled() view returns (bool)",
 "function takeProfitCapBps() view returns (uint256)",
 "function userEntryPrice(uint256,address) view returns (uint256)",
@@ -374,12 +406,78 @@ const ROUTER_ABI = [
 "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
 "function addLiquidity(address,address,uint256,uint256,uint256,uint256,address,uint256)"
 ];
-const ERC20_ABI = ["function balanceOf(address) view returns (uint256)", "function symbol() view returns (string)", "function approve(address,uint256) returns (bool)"];
+const ERC20_ABI = ["function balanceOf(address) view returns (uint256)", "function symbol() view returns (string)", "function allowance(address,address) view returns (uint256)", "function approve(address,uint256) returns (bool)"];
 
 function log(msg, c = "#e2e8f0") {
 const el = document.getElementById("log");
 const line = document.createElement("div"); line.style.color = c; line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`; el.appendChild(line);
 el.scrollTop = el.scrollHeight;
+}
+
+const TRACKED_ASSETS = [
+{ ticker: "BTC", cat: "Crypto", sched: "24/7 Always Open" },
+{ ticker: "ETH", cat: "Crypto", sched: "24/7 Always Open" },
+{ ticker: "BNB", cat: "Crypto", sched: "24/7 Always Open" },
+{ ticker: "PAXG", cat: "Tokenized Gold", sched: "24/7 Always Open" },
+{ ticker: "USDT", cat: "FX (USDT/INRP)", sched: "24/7 LP Pool Oracle" },
+{ ticker: "XAU", cat: "Commodity", sched: "24/5 (Mon–Fri)" },
+{ ticker: "EUR", cat: "Forex", sched: "24/5 (Mon–Fri)" },
+{ ticker: "JPY", cat: "Forex", sched: "24/5 (Mon–Fri)" },
+{ ticker: "QQQ", cat: "US Equity ETF", sched: "Mon–Fri (9:30–16:00 EST)" },
+{ ticker: "BTC/ETH", cat: "Crypto Cross", sched: "24/7 Always Open" }
+];
+
+function autoFillMarketMeta() {
+const t = document.getElementById("cmTicker").value.replace("/", "");
+const isLong = document.getElementById("cmSide").value === "true";
+const lev = document.getElementById("cmLev").value || "10";
+document.getElementById("cmName").value = `${t} ${lev}x ${isLong ? "Long" : "Short"}`;
+document.getElementById("cmSym").value = `${t}${lev}${isLong ? "L" : "S"}`;
+}
+
+function pickAssetForMarket(ticker) {
+document.getElementById("cmTicker").value = ticker;
+autoFillMarketMeta();
+}
+
+async function loadSupportedAssets() {
+const provider = getProvider();
+const v19Addr = document.getElementById("cfgV19").value.trim();
+if (!v19Addr) return;
+const v19 = new ethers.Contract(v19Addr, V19_ABI, provider);
+
+const usdtId = ethers.keccak256(ethers.toUtf8Bytes("USDT"));
+const usdtPxBig = await v19.getEffectiveAssetPrice(usdtId).catch(() => 0n);
+const usdtRate = usdtPxBig > 0n ? Number(ethers.formatUnits(usdtPxBig, 18)) : 0;
+
+let html = "";
+for (const a of TRACKED_ASSETS) {
+const id = ethers.keccak256(ethers.toUtf8Bytes(a.ticker));
+try {
+const px = await v19.getEffectiveAssetPrice(id);
+if (px > 0n) {
+const rawNum = Number(ethers.formatUnits(px, 18));
+const formattedPx = rawNum.toLocaleString(undefined, { maximumFractionDigits: 4 });
+const inrpEq = (a.ticker !== "USDT" && !a.ticker.includes("/") && usdtRate > 0)
+? `<br/><span style="color:#94a3b8; font-size:11px;">≈ ${(rawNum * usdtRate).toLocaleString(undefined, { maximumFractionDigits: 2 })} INRP</span>`
+: (a.ticker === "USDT" ? `<br/><span style="color:#94a3b8; font-size:11px;">INRP per 1 USDT</span>` : "");
+
+html += `<tr>
+<td><strong>${a.ticker}</strong></td>
+<td>${a.cat}</td>
+<td>${a.sched}</td>
+<td style="color:#38bdf8; font-weight:600;">${formattedPx}${inrpEq}</td>
+<td style="color:#34d399; font-weight:600;">● LIVE &amp; TRADEABLE</td>
+<td><button type="button" class="action green" style="margin:0; padding:4px 10px;" onclick="pickAssetForMarket('${a.ticker}')">Select</button></td>
+</tr>`;
+} else {
+html += `<tr><td>${a.ticker}</td><td>${a.cat}</td><td>${a.sched}</td><td>-</td><td style="color:#94a3b8;">Not Registered</td><td>-</td></tr>`;
+}
+} catch {
+html += `<tr><td>${a.ticker}</td><td>${a.cat}</td><td>${a.sched}</td><td>-</td><td style="color:#f59e0b;">Closed / Cooldown</td><td>-</td></tr>`;
+}
+}
+document.getElementById("supportedAssetsTable").innerHTML = html;
 }
 
 function loadSavedConfig() {
@@ -604,32 +702,121 @@ return { to: address, value: "0", data: iface.encodeFunctionData(method, args) }
 }
 function toCodeBytes(str) { return str.trim() ? ethers.keccak256(ethers.toUtf8Bytes(str.trim())) : ethers.ZeroHash; }
 async function refreshAll() {
+const setText = (id, value) => { const el = document.getElementById(id); if (el) el.innerText = value; };
+const setHTML = (id, value) => { const el = document.getElementById(id); if (el) el.innerHTML = value; };
 try {
-const provider=getProvider(); const v19Addr=document.getElementById("cfgV19").value.trim();
-const vaultAddr=document.getElementById("cfgVault").value.trim(); const mktAddr=document.getElementById("cfgMkt").value.trim(); const inrpAddr=document.getElementById("cfgInrp").value.trim();
-if(!ethers.isAddress(v19Addr)) return;
-const v19=new ethers.Contract(v19Addr,V19_ABI,provider);
-const pool=await v19.totalPoolLiquidityINRP(); const reserve=await v19.availableInrpYield();
-document.getElementById("kpiPool").innerText=Number(ethers.formatUnits(pool,6)).toLocaleString();
-document.getElementById("kpiReserve").innerText=Number(ethers.formatUnits(reserve,6)).toLocaleString();
-document.getElementById("anPool").innerText=ethers.formatUnits(pool,6); document.getElementById("anSeed").innerText=ethers.formatUnits(await v19.adminSeedReserveINRP(),6);
-document.getElementById("anRes").innerText=ethers.formatUnits(reserve,6); document.getElementById("anCol").innerText=ethers.formatUnits(await v19.totalActiveCollateralINRP(),6);
-const [borrow,funding,liq]=await Promise.all([v19.accruedBorrowFeesINRP(),v19.accruedFundingCutINRP(),v19.accruedLiquidationPenaltiesINRP()]);
-document.getElementById("anAcc").innerText=`${ethers.formatUnits(borrow,6)} / ${ethers.formatUnits(funding,6)} / ${ethers.formatUnits(liq,6)}`;
-let lp=0n, partner=0n;
-if(userAddr) {
-if(ethers.isAddress(inrpAddr)){const token=new ethers.Contract(inrpAddr,ERC20_ABI,provider); document.getElementById("kpiInrp").innerText=Number(ethers.formatUnits(await token.balanceOf(userAddr),6)).toFixed(2);}
-const usdt=new ethers.Contract(BSC_USDT,ERC20_ABI,provider); document.getElementById("kpiUsdt").innerText=Number(ethers.formatUnits(await usdt.balanceOf(userAddr),18)).toFixed(2);
-document.getElementById("stMyLp").innerText=ethers.formatUnits(await v19.lpBalancesINRP(userAddr),6)+" INRP";
-if(ethers.isAddress(vaultAddr)){const vault=new ethers.Contract(vaultAddr,VAULT_ABI,provider); lp=await vault.pendingLpRewardsUSDT(userAddr); document.getElementById("stLpUsdt").innerText=ethers.formatUnits(lp,18)+" USDT"; const ref=await vault.userReferrer(userAddr); document.getElementById("stMyRef").innerText=ref===ethers.ZeroAddress?"None":ref; const p=await vault.partners(userAddr); partner=p.pendingUSDT; document.getElementById("stPartnerCode").innerText=p.isRegistered?p.code:"Not Registered"; document.getElementById("stPartnerUsdt").innerText=ethers.formatUnits(partner,18)+" USDT";}
-document.getElementById("kpiRewards").innerText=Number(ethers.formatUnits(lp+partner,18)).toFixed(4);
+const provider = getProvider();
+const v19Addr = document.getElementById("cfgV19").value.trim();
+const vaultAddr = document.getElementById("cfgVault").value.trim();
+const mktAddr = document.getElementById("cfgMkt").value.trim();
+const inrpAddr = document.getElementById("cfgInrp").value.trim();
+if (!ethers.isAddress(v19Addr)) throw new Error("Enter a valid V19 protocol address.");
+
+const v19 = new ethers.Contract(v19Addr, V19_ABI, provider);
+const [pool, reserve, seed, collateral, borrow, funding, liq, next, tp, cap] = await Promise.all([
+v19.totalPoolLiquidityINRP(), v19.availableInrpYield(), v19.adminSeedReserveINRP(),
+v19.totalActiveCollateralINRP(), v19.accruedBorrowFeesINRP(),
+v19.accruedFundingCutINRP(), v19.accruedLiquidationPenaltiesINRP(),
+v19.nextMarketId(), v19.takeProfitEnabled(), v19.takeProfitCapBps()
+]);
+setText("kpiPool", Number(ethers.formatUnits(pool, 6)).toLocaleString());
+setText("kpiReserve", Number(ethers.formatUnits(reserve, 6)).toLocaleString());
+setText("anPool", ethers.formatUnits(pool, 6));
+setText("anSeed", ethers.formatUnits(seed, 6));
+setText("anRes", ethers.formatUnits(reserve, 6));
+setText("anCol", ethers.formatUnits(collateral, 6));
+setText("anAcc", `${ethers.formatUnits(borrow, 6)} / ${ethers.formatUnits(funding, 6)} / ${ethers.formatUnits(liq, 6)}`);
+
+let lp = 0n, partner = 0n;
+if (userAddr) {
+if (ethers.isAddress(inrpAddr)) {
+const token = new ethers.Contract(inrpAddr, ERC20_ABI, provider);
+setText("kpiInrp", Number(ethers.formatUnits(await token.balanceOf(userAddr), 6)).toFixed(2));
 }
-const next=Number(await v19.nextMarketId()); const tp=await v19.takeProfitEnabled(); const cap=await v19.takeProfitCapBps(); let rows="", options="";
-for(let id=1;id<next;id++){const m=await v19.getMarketInfo(id); if(!m.isActive) continue; const [nav,px]=await Promise.all([v19.getMarketNAV(id),v19.getEffectiveAssetPrice(m.assetId)]); const tok=new ethers.Contract(m.marketToken,ERC20_ABI,provider); const sym=await tok.symbol().catch(()=>"PERP"); const bal=userAddr?await tok.balanceOf(userAddr):0n; const entry=userAddr?await v19.userEntryPrice(id,userAddr):0n; const capPx=(tp&&cap>0n&&entry>0n)?(m.isLong?entry*(10000n+cap)/10000n:entry*(10000n-cap)/10000n):0n; const [, ,net,hit]=userAddr&&bal>0n?await v19.quoteRedeemUser(id,userAddr,bal):[0n,0n,0n,false]; const side=m.isLong?"LONG":"SHORT"; const entryTxt=entry>0n?`${Number(ethers.formatUnits(entry,18)).toFixed(2)} / ${Number(ethers.formatUnits(capPx,18)).toFixed(2)}${hit?" (HIT)":""}`:"-"; options+=`<option value="${id}" data-token="${m.marketToken}">#${id} - ${sym} (${side} ${m.leverage}x)</option>`; rows+=`<tr><td>${id}</td><td>${sym}</td><td>${side} ${m.leverage}x</td><td>${Number(ethers.formatUnits(px,18)).toFixed(4)}</td><td>${entryTxt}</td><td>${Number(ethers.formatUnits(nav,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(bal,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(net,6)).toFixed(2)} INRP</td></tr>`; }
-document.getElementById("marketsTable").innerHTML=rows||'<tr><td colspan="8">No active markets yet.</td></tr>'; ["mintMktSelect","redeemMktSelect","p2pMktSelect","dexMktSelect"].forEach(id=>document.getElementById(id).innerHTML=options);
-if(ethers.isAddress(mktAddr)){const mkt=new ethers.Contract(mktAddr,MKT_ABI,provider); const count=Number(await mkt.nextOrderId()); let orderRows=""; for(let id=1;id<count;id++){const o=await mkt.orders(id); if(!o.isActive)continue; orderRows+=`<tr><td>${id}</td><td>${o.isSellOrder?"SELL (ASK)":"BUY (BID)"}</td><td>${o.perpToken.slice(0,8)}...</td><td>${Number(ethers.formatUnits(o.remainingTokens,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(o.pricePerTokenINRP,18)).toFixed(4)}</td><td><button type="button" class="action" onclick="doFillOrder(${id})">Fill Full</button></td></tr>`;} document.getElementById("ordersTable").innerHTML=orderRows||'<tr><td colspan="6">No active P2P orders.</td></tr>'; }
-log("Data refreshed (read-only).","#34d399");
-} catch(e) { log("Refresh error: "+(e.shortMessage||e.message),"#f87171"); }
+const usdt = new ethers.Contract(BSC_USDT, ERC20_ABI, provider);
+setText("kpiUsdt", Number(ethers.formatUnits(await usdt.balanceOf(userAddr), 18)).toFixed(2));
+setText("stMyLp", ethers.formatUnits(await v19.lpBalancesINRP(userAddr), 6) + " INRP");
+
+if (ethers.isAddress(vaultAddr)) {
+const vault = new ethers.Contract(vaultAddr, VAULT_ABI, provider);
+try {
+lp = await vault.pendingLpRewardsUSDT(userAddr);
+setText("stLpUsdt", ethers.formatUnits(lp, 18) + " USDT");
+} catch (e) { setText("stLpUsdt", "Unavailable"); }
+try {
+const ref = await vault.userReferrer(userAddr);
+setText("stMyRef", ref === ethers.ZeroAddress ? "None" : ref);
+const p = await vault.partners(userAddr);
+partner = p.pendingUSDT;
+setText("stPartnerCode", p.isRegistered ? p.code : "Not Registered");
+setText("stPartnerUsdt", ethers.formatUnits(partner, 18) + " USDT");
+} catch (e) {
+setText("stMyRef", "Unavailable");
+setText("stPartnerCode", "Unavailable");
+setText("stPartnerUsdt", "Unavailable");
+}
+}
+setText("kpiRewards", Number(ethers.formatUnits(lp + partner, 18)).toFixed(4));
+}
+
+let rows = "", options = "";
+const endId = Number(next);
+for (let id = 1; id < endId; id++) {
+try {
+const m = await v19.getMarketInfo(id);
+if (!m.isActive) continue;
+const [nav, px] = await Promise.all([
+v19.getMarketNAV(id).catch(() => 0n),
+v19.getEffectiveAssetPrice(m.assetId).catch(() => 0n)
+]);
+const tok = new ethers.Contract(m.marketToken, ERC20_ABI, provider);
+const sym = await tok.symbol().catch(() => "PERP");
+const bal = userAddr ? await tok.balanceOf(userAddr).catch(() => 0n) : 0n;
+const entry = userAddr ? await v19.userEntryPrice(id, userAddr).catch(() => 0n) : 0n;
+const capPx = (tp && cap > 0n && entry > 0n)
+? (m.isLong ? entry * (10000n + cap) / 10000n : entry * (10000n - cap) / 10000n) : 0n;
+const [, , net, hit] = (userAddr && bal > 0n && nav > 0n)
+? await v19.quoteRedeemUser(id, userAddr, bal).catch(() => [0n, 0n, 0n, false])
+: [0n, 0n, 0n, false];
+const side = m.isLong ? "LONG" : "SHORT";
+options += `<option value="${id}" data-token="${m.marketToken}">#${id} - ${sym} (${side} ${m.leverage}x)</option>`;
+const entryTxt = entry > 0n
+? `${Number(ethers.formatUnits(entry, 18)).toFixed(2)} / ${Number(ethers.formatUnits(capPx, 18)).toFixed(2)}${hit ? " (HIT)" : ""}` : "-";
+const pxTxt = px > 0n ? Number(ethers.formatUnits(px, 18)).toLocaleString(undefined, {maximumFractionDigits: 4}) : "Unavailable";
+rows += `<tr><td>#${id}</td><td><strong>${sym}</strong></td><td>${side} ${m.leverage}x</td><td>${pxTxt}</td><td>${entryTxt}</td><td>${nav > 0n ? Number(ethers.formatUnits(nav,18)).toFixed(4) : "0.0000"}</td><td>${Number(ethers.formatUnits(bal,18)).toFixed(4)}</td><td style="color:#34d399;font-weight:bold;">${Number(ethers.formatUnits(net,6)).toFixed(2)} INRP</td></tr>`;
+} catch (marketErr) {
+log(`Market #${id} read error: ${marketErr.shortMessage || marketErr.message}`, "#f59e0b");
+}
+}
+setHTML("marketsTable", rows || '<tr><td colspan="8">No active markets yet.</td></tr>');
+["mintMktSelect", "redeemMktSelect", "p2pMktSelect", "dexMktSelect"].forEach(id => {
+const el = document.getElementById(id);
+if (el) el.innerHTML = options || '<option value="">No active markets</option>';
+});
+
+if (ethers.isAddress(mktAddr)) {
+try {
+const mkt = new ethers.Contract(mktAddr, MKT_ABI, provider);
+const count = Number(await mkt.nextOrderId());
+let orderRows = "";
+for (let id = 1; id < count; id++) {
+try {
+const o = await mkt.orders(id);
+if (!o.isActive) continue;
+orderRows += `<tr><td>${id}</td><td>${o.isSellOrder ? "SELL (ASK)" : "BUY (BID)"}</td><td>${o.perpToken.slice(0,8)}...</td><td>${Number(ethers.formatUnits(o.remainingTokens,18)).toFixed(4)}</td><td>${Number(ethers.formatUnits(o.pricePerTokenINRP,18)).toFixed(4)}</td><td><button type="button" class="action" onclick="doFillOrder(${id})">Fill Full</button></td></tr>`;
+} catch (orderErr) { log(`Order #${id} read error: ${orderErr.shortMessage || orderErr.message}`, "#f59e0b"); }
+}
+setHTML("ordersTable", orderRows || '<tr><td colspan="6">No active P2P orders.</td></tr>');
+} catch (orderErr) {
+setHTML("ordersTable", '<tr><td colspan="6">P2P marketplace data unavailable. Check Marketplace V5 address / ABI.</td></tr>');
+}
+}
+try { await loadSupportedAssets(); }
+catch (assetErr) { log("Asset table refresh error: " + (assetErr.shortMessage || assetErr.message), "#f59e0b"); }
+log("Data refreshed (read-only).", "#34d399");
+} catch (e) {
+log("Refresh error: " + (e.shortMessage || e.message), "#f87171");
+}
 }
 async function quoteMintUI() {
 try {
@@ -770,16 +957,57 @@ log(safeMode ? "Liquidity addition proposed in Safe." : "PancakeSwap V2 LP added
 async function doLpAdd() {
 try {
 await requireWallet();
-const v19Addr = document.getElementById("cfgV19").value.trim();
-const amt = ethers.parseUnits(document.getElementById("lpAmt").value.trim(), 6);
-const calls = [
-encodeCall(document.getElementById("cfgInrp").value.trim(), ERC20_ABI, "approve", [v19Addr, amt]),
-encodeCall(v19Addr, V19_ABI, "addLiquidity", [amt])
-];
-await sendCalls(calls);
-log(safeMode ? "LP addition proposed in Safe." : "LP INRP added!", safeMode ? "#fbbf24" : "#34d399");
-refreshAll();
-} catch (e) { log("Error: " + (e.shortMessage || e.message), "#f87171"); }
+const v19Addr = ethers.getAddress(document.getElementById("cfgV19").value.trim());
+const inrpAddr = ethers.getAddress(document.getElementById("cfgInrp").value.trim());
+const rawAmount = document.getElementById("lpAmt").value.trim();
+if (!rawAmount || !(Number(rawAmount) > 0)) throw new Error("Enter a positive INRP amount.");
+const amt = ethers.parseUnits(rawAmount, 6);
+
+
+const provider = getProvider();
+const tokenRead = new ethers.Contract(inrpAddr, ERC20_ABI, provider);
+const v19Read = new ethers.Contract(v19Addr, V19_ABI, provider);
+const [balance, allowance, paused, blocked, poolLiquidity] = await Promise.all([
+tokenRead.balanceOf(userAddr),
+tokenRead.allowance(userAddr, v19Addr),
+v19Read.paused(),
+v19Read.blacklisted(userAddr),
+v19Read.totalPoolLiquidityINRP()
+]);
+if (poolLiquidity === 0n && amt <= 1000n) throw new Error("The first LP deposit must be greater than 0.001 INRP (1,000 token base units).");
+if (paused) throw new Error("V19 protocol is paused; LP deposits are disabled.");
+if (blocked) throw new Error("This wallet is blacklisted by the V19 protocol.");
+if (balance < amt) throw new Error(`Insufficient INRP balance. Available: ${ethers.formatUnits(balance, 6)} INRP.`);
+
+if (allowance < amt) {
+const approveCall = encodeCall(inrpAddr, ERC20_ABI, "approve", [v19Addr, amt]);
+if (safeMode) {
+await sendCalls([approveCall]);
+log("Approval proposal sent to Safe. Execute the approval in Safe, then click “Approve & Add Liquidity” again. The liquidity call is deliberately not batched before allowance is confirmed.", "#fbbf24");
+return;
+}
+const approveTx = await signer.sendTransaction({to: approveCall.to, value: 0n, data: approveCall.data});
+log("INRP approval sent: " + approveTx.hash, "#fbbf24");
+const approveReceipt = await approveTx.wait();
+if (!approveReceipt || approveReceipt.status !== 1) throw new Error("INRP approval failed; liquidity was not submitted.");
+const confirmedAllowance = await tokenRead.allowance(userAddr, v19Addr);
+if (confirmedAllowance < amt) throw new Error("Approval receipt succeeded but allowance is still below the requested amount.");
+}
+
+// Simulate from the actual wallet/Safe address before creating a proposal or sending a transaction.
+// This also surfaces a revert inside feeVault.syncLpRewardSnapshot before Safe reports GS013.
+try {
+await v19Read.addLiquidity.staticCall(amt, { from: userAddr });
+} catch (simErr) {
+throw new Error("LP deposit preflight reverted: " + (simErr.shortMessage || simErr.reason || simErr.message || "unknown contract revert"));
+}
+const addCall = encodeCall(v19Addr, V19_ABI, "addLiquidity", [amt]);
+await sendCalls([addCall]);
+log(safeMode ? "LP deposit proposal sent to Safe. Review and execute it there." : "LP INRP deposit confirmed.", safeMode ? "#fbbf24" : "#34d399");
+await refreshAll();
+} catch (e) {
+log("LP deposit error: " + (e.shortMessage || e.message), "#f87171");
+}
 }
 async function doLpRemove() {
 try {
@@ -859,9 +1087,19 @@ detectSafeApp().then(found => {
 if (!found) log("Safe context not detected. Outside Safe, connect an injected wallet or WalletConnect.", "#94a3b8");
 });
 function showTab(idx) {
-document.querySelectorAll(".tab-btn").forEach(function(b, i) { b.classList.toggle("active", i === idx); });
-document.querySelectorAll(".tab-panel").forEach(function(p, i) { p.classList.toggle("active", i === idx); });
+document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === Number(idx)));
+document.querySelectorAll(".tab-panel").forEach((p, i) => p.classList.toggle("active", i === Number(idx)));
 }
+
+// This file uses an ES module for ethers; inline HTML handlers need explicit window exports.
+Object.assign(window, {
+showTab, refreshAll, connectSafeApp, connectInjected, connectWalletConnect,
+saveConfig, resetConfig, doMint, doRedeem, doCreateMarket, doPostOrder,
+doFillOrder, doDexSwap, doDexAddLp, doLpAdd, doLpRemove, doClaimLp,
+doRegPartner, doClaimPartner, doBindRef, doAdminSeed, doSetFeed, doRegAsset,
+pickAssetForMarket, autoFillMarketMeta
+});
+refreshAll();
 
 </script>
 <div style="display:flex; align-items:center; gap:12px;">
@@ -883,4 +1121,6 @@ NEXT-GEN INRP PERPETUALS · TRADE LEVERAGE LIKE A TOKEN . LEVERAGE UPTO 100X . R
 
 </body>
 </html>
+
+
 
