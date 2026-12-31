@@ -982,8 +982,9 @@ if (balance < amt) throw new Error(`Insufficient INRP balance. Available: ${ethe
 if (allowance < amt) {
 const approveCall = encodeCall(inrpAddr, ERC20_ABI, "approve", [v19Addr, amt]);
 if (safeMode) {
-await sendCalls([approveCall]);
-log("Approval proposal sent to Safe. Execute the approval in Safe, then click “Approve & Add Liquidity” again. The liquidity call is deliberately not batched before allowance is confirmed.", "#fbbf24");
+const approvalProposal = await sendCalls([approveCall]);
+const proposalHash = approvalProposal && (approvalProposal.safeTxHash || approvalProposal.txHash);
+log("SAFE STEP 1/2 — INRP approval proposal created" + (proposalHash ? " (" + proposalHash + ")" : "") + ". Open Safe and have the owners EXECUTE this approval. No deposit call has been submitted yet. After execution, return here and click “Approve & Add Liquidity” again; the dApp will re-read allowance before proposing the deposit.", "#fbbf24");
 return;
 }
 const approveTx = await signer.sendTransaction({to: approveCall.to, value: 0n, data: approveCall.data});
@@ -992,6 +993,17 @@ const approveReceipt = await approveTx.wait();
 if (!approveReceipt || approveReceipt.status !== 1) throw new Error("INRP approval failed; liquidity was not submitted.");
 const confirmedAllowance = await tokenRead.allowance(userAddr, v19Addr);
 if (confirmedAllowance < amt) throw new Error("Approval receipt succeeded but allowance is still below the requested amount.");
+} else if (safeMode) {
+log("SAFE STEP 2/2 — On-chain allowance check passed. Simulating the V19 deposit before creating its separate Safe proposal…", "#fbbf24");
+}
+
+// For Safe, this fresh on-chain allowance read is the gate between the approval
+// proposal and the separate deposit proposal. A proposal alone never counts as approval.
+if (safeMode) {
+const safeConfirmedAllowance = await tokenRead.allowance(userAddr, v19Addr);
+if (safeConfirmedAllowance < amt) {
+throw new Error("Safe allowance is not confirmed on-chain yet. Execute the INRP approval proposal in Safe, wait for its transaction to confirm, then click again.");
+}
 }
 
 // Simulate from the actual wallet/Safe address before creating a proposal or sending a transaction.
@@ -1002,8 +1014,13 @@ await v19Read.addLiquidity.staticCall(amt, { from: userAddr });
 throw new Error("LP deposit preflight reverted: " + (simErr.shortMessage || simErr.reason || simErr.message || "unknown contract revert"));
 }
 const addCall = encodeCall(v19Addr, V19_ABI, "addLiquidity", [amt]);
-await sendCalls([addCall]);
-log(safeMode ? "LP deposit proposal sent to Safe. Review and execute it there." : "LP INRP deposit confirmed.", safeMode ? "#fbbf24" : "#34d399");
+const depositSubmission = await sendCalls([addCall]);
+if (safeMode) {
+const depositHash = depositSubmission && (depositSubmission.safeTxHash || depositSubmission.txHash);
+log("SAFE STEP 2/2 — V19 addLiquidity deposit proposal created" + (depositHash ? " (" + depositHash + ")" : "") + ". Review and EXECUTE this separate deposit proposal in Safe. The dApp verified the executed INRP allowance before creating it.", "#fbbf24");
+} else {
+log("LP INRP deposit confirmed.", "#34d399");
+}
 await refreshAll();
 } catch (e) {
 log("LP deposit error: " + (e.shortMessage || e.message), "#f87171");
